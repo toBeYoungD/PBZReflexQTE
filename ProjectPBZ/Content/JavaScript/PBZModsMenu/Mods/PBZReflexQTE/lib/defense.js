@@ -9,7 +9,9 @@
  */
 
 const {
-    getUE,
+    getTestHooks,
+    safeUEType,
+    safeStaticClass,
     isValidUObject,
     safeName,
     safeClassName,
@@ -17,8 +19,12 @@ const {
     writeProp,
     getAbilitySystemComponent,
     arrayLikeToJs,
+    getAbilitySpecs,
+    getSpecAbilityInstances,
+    isAbilitySpecActive,
     getAllObjectsOfClass,
-    loadClassSafe
+    loadClassSafe,
+    loadAssetSafe
 } = require("./ue_utils");
 
 const SLOWMO_GRACE_MS = 1200;
@@ -48,20 +54,28 @@ function createDefenseManager(logger) {
     let lastScanMs = 0;
     let lastBridgeTriggerMs = 0;
     let cachedDodgeTag = null;
+    let loggedProbe = false;
 
     function resolveCombatConfigs() {
-        const UE = getUE();
-        if (!UE) return [];
         const results = [];
         const seen = new Set();
 
         const candidates = [];
-        if (UE.Object && typeof UE.Object.StaticClass === "function") {
-            const objs = getAllObjectsOfClass(UE.Object.StaticClass());
-            for (const o of objs) candidates.push(o);
+        const objCls = safeStaticClass("Object");
+        if (objCls) {
+            for (const o of getAllObjectsOfClass(objCls)) candidates.push(o);
         }
-        if (Array.isArray(UE.__GlobalCombatConfigs)) {
-            for (const o of UE.__GlobalCombatConfigs) candidates.push(o);
+        const assetPaths = [
+            "/Game/PBZContent/Gameplay/GlobalConfig_Combat_Default.GlobalConfig_Combat_Default",
+            "/Game/PBZContent/Gameplay/GlobalConfig_Combat.GlobalConfig_Combat"
+        ];
+        for (const p of assetPaths) {
+            const loaded = loadAssetSafe(p);
+            if (loaded) candidates.push(loaded);
+        }
+        const hooks = getTestHooks();
+        if (hooks && Array.isArray(hooks.globalCombatConfigs)) {
+            for (const o of hooks.globalCombatConfigs) candidates.push(o);
         }
 
         for (const obj of candidates) {
@@ -79,24 +93,25 @@ function createDefenseManager(logger) {
 
     function resolvePerfectDashCdo() {
         if (isValidUObject(perfectDashCdo)) return perfectDashCdo;
-        const UE = getUE();
-        if (!UE) return null;
 
-        if (UE.GE_PerfectDash_C && typeof UE.GE_PerfectDash_C.GetDefaultObject === "function") {
-            const cdo = UE.GE_PerfectDash_C.GetDefaultObject();
-            if (isValidUObject(cdo)) { perfectDashCdo = cdo; return cdo; }
-        }
-        if (UE.__PerfectDashCDO && isValidUObject(UE.__PerfectDashCDO)) {
-            perfectDashCdo = UE.__PerfectDashCDO;
+        const hooks = getTestHooks();
+        if (hooks && isValidUObject(hooks.perfectDashCdo)) {
+            perfectDashCdo = hooks.perfectDashCdo;
             return perfectDashCdo;
+        }
+        const geClsObj = safeUEType("GE_PerfectDash_C");
+        if (geClsObj && typeof geClsObj.GetDefaultObject === "function") {
+            const cdo = geClsObj.GetDefaultObject();
+            if (isValidUObject(cdo)) { perfectDashCdo = cdo; return cdo; }
         }
         const cls = loadClassSafe("/Game/PBZContent/Gameplay/Ability/Effect/GE_PerfectDash.GE_PerfectDash_C");
         if (cls && typeof cls.GetDefaultObject === "function") {
             const cdo = cls.GetDefaultObject();
             if (isValidUObject(cdo)) { perfectDashCdo = cdo; return cdo; }
         }
-        if (UE.GameplayEffect && typeof UE.GameplayEffect.StaticClass === "function") {
-            const effects = getAllObjectsOfClass(UE.GameplayEffect.StaticClass());
+        const geStatic = safeStaticClass("GameplayEffect");
+        if (geStatic) {
+            const effects = getAllObjectsOfClass(geStatic);
             for (const eff of effects) {
                 if (!isValidUObject(eff)) continue;
                 const nm = safeName(eff) + " " + safeClassName(eff);
@@ -164,47 +179,44 @@ function createDefenseManager(logger) {
         const asc = getAbilitySystemComponent(player);
         if (!asc) return;
 
-        const specs = typeof asc.GetActivatableAbilities === "function"
-            ? arrayLikeToJs(asc.GetActivatableAbilities())
-            : arrayLikeToJs(readProp(asc, ["ActivatableAbilities"]));
-
+        const specs = getAbilitySpecs(asc);
         for (let i = 0; i < specs.length; i++) {
             const spec = specs[i];
-            if (!spec) continue;
-            const inst = readProp(spec, ["PrimaryInstance", "AbilityInstance", "Ability"]);
-            if (!isValidUObject(inst)) continue;
-            const nm = safeClassName(inst) + " " + safeName(inst);
-            if (!SWITCH_OR_GP_RE.test(nm)) continue;
+            const instances = getSpecAbilityInstances(spec);
+            for (const inst of instances) {
+                const nm = safeClassName(inst) + " " + safeName(inst);
+                if (!SWITCH_OR_GP_RE.test(nm)) continue;
 
-            const timelines = [];
-            const direct = readProp(inst, ["Timeline", "LGATimeline", "ActionTimeline"]);
-            if (direct) timelines.push(direct);
-            for (const tl of arrayLikeToJs(readProp(inst, ["Timelines", "TimelineList"]))) {
-                if (tl) timelines.push(tl);
-            }
-
-            for (let tIdx = 0; tIdx < timelines.length; tIdx++) {
-                const tl = timelines[tIdx];
-                const actions = [];
-                for (const a of arrayLikeToJs(readProp(tl, ["Actions", "ActionList", "TimelineActions"]))) actions.push(a);
-                for (const tr of arrayLikeToJs(readProp(tl, ["Tracks", "ActionTracks", "Sections"]))) {
-                    for (const a of arrayLikeToJs(readProp(tr, ["Actions", "Items", "Events"]))) actions.push(a);
+                const timelines = [];
+                const direct = readProp(inst, ["Timeline", "LGATimeline", "ActionTimeline"]);
+                if (direct) timelines.push(direct);
+                for (const tl of arrayLikeToJs(readProp(inst, ["Timelines", "TimelineList"]))) {
+                    if (tl) timelines.push(tl);
                 }
 
-                for (let aIdx = 0; aIdx < actions.length; aIdx++) {
-                    const act = actions[aIdx];
-                    if (!isValidUObject(act)) continue;
-                    if (!/GAA_DeflectFrame/i.test(safeClassName(act))) continue;
-
-                    const key = (safeName(tl) || nm) + "::" + aIdx;
-                    let rec = deflectFrameBackups.get(key);
-                    if (!rec) {
-                        const dur = readProp(act, DURATION_FIELDS);
-                        if (!Number.isFinite(dur)) continue;
-                        rec = { act, origDur: dur };
-                        deflectFrameBackups.set(key, rec);
+                for (let tIdx = 0; tIdx < timelines.length; tIdx++) {
+                    const tl = timelines[tIdx];
+                    const actions = [];
+                    for (const a of arrayLikeToJs(readProp(tl, ["Actions", "ActionList", "TimelineActions"]))) actions.push(a);
+                    for (const tr of arrayLikeToJs(readProp(tl, ["Tracks", "ActionTracks", "Sections"]))) {
+                        for (const a of arrayLikeToJs(readProp(tr, ["Actions", "Items", "Events"]))) actions.push(a);
                     }
-                    writeProp(act, DURATION_FIELDS, rec.origDur * parryMult);
+
+                    for (let aIdx = 0; aIdx < actions.length; aIdx++) {
+                        const act = actions[aIdx];
+                        if (!isValidUObject(act)) continue;
+                        if (!/GAA_DeflectFrame/i.test(safeClassName(act))) continue;
+
+                        const key = (safeName(tl) || nm) + "::" + aIdx;
+                        let rec = deflectFrameBackups.get(key);
+                        if (!rec) {
+                            const dur = readProp(act, DURATION_FIELDS);
+                            if (!Number.isFinite(dur)) continue;
+                            rec = { act, origDur: dur };
+                            deflectFrameBackups.set(key, rec);
+                        }
+                        writeProp(act, DURATION_FIELDS, rec.origDur * parryMult);
+                    }
                 }
             }
         }
@@ -232,18 +244,13 @@ function createDefenseManager(logger) {
     function isSwitchOrGuardPointRunning(player) {
         const asc = getAbilitySystemComponent(player);
         if (!asc) return false;
-        const specs = typeof asc.GetActivatableAbilities === "function"
-            ? arrayLikeToJs(asc.GetActivatableAbilities())
-            : arrayLikeToJs(readProp(asc, ["ActivatableAbilities"]));
+        const specs = getAbilitySpecs(asc);
 
         for (const spec of specs) {
-            if (!spec) continue;
-            const activeProp = readProp(spec, ["ActiveCount", "bIsActive", "IsActive"]);
-            const isActive = typeof activeProp === "number" ? activeProp > 0 : !!activeProp ||
-                (typeof spec.IsActive === "function" && !!spec.IsActive());
-            if (!isActive) continue;
-            const inst = readProp(spec, ["PrimaryInstance", "AbilityInstance", "Ability"]);
-            const nm = safeClassName(inst || spec) + " " + safeName(inst || spec);
+            if (!isAbilitySpecActive(spec)) continue;
+            const instances = getSpecAbilityInstances(spec);
+            const target = instances[0] || spec;
+            const nm = safeClassName(target) + " " + safeName(target);
             if (SWITCH_OR_GP_RE.test(nm)) return true;
         }
         return false;
@@ -304,10 +311,19 @@ function createDefenseManager(logger) {
         if (nowMs - lastScanMs >= 250 || !boostAllowed) {
             lastScanMs = nowMs;
             applyCombatConfigs(parryMult, spamCdMode);
-            applyPerfectDashScaling(evadeMult);
+            const dashOk = applyPerfectDashScaling(evadeMult);
             if (isValidUObject(player)) {
                 applyDeflectFramesOnPlayer(player, parryMult);
                 syncAlwaysParryFallback(player, boostAllowed && cfg.ParryWindow === "Always");
+            }
+            if (!loggedProbe && logger) {
+                loggedProbe = true;
+                logger.event(
+                    "PROBE",
+                    "Defense combatConfigs=" + configBackups.size
+                    + " perfectDashCdo=" + (dashOk || isValidUObject(perfectDashCdo))
+                    + " deflectFrames=" + deflectFrameBackups.size
+                );
             }
         }
 

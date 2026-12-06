@@ -8,13 +8,16 @@
  */
 
 const {
-    getUE,
+    safeStaticClass,
     isValidUObject,
     safeName,
     safeClassName,
     readProp,
     getAbilitySystemComponent,
     arrayLikeToJs,
+    getAbilitySpecs,
+    getSpecAbilityInstances,
+    isAbilitySpecActive,
     getAllActorsOfClass
 } = require("./ue_utils");
 
@@ -124,14 +127,14 @@ function extractTimelineActions(abilityObj) {
 
     const actions = [];
     for (const tl of timelines) {
-        const directActions = readProp(tl, ["Actions", "ActionList", "TimelineActions"]);
+        const directActions = readProp(tl, ["Actions", "ActionList", "TimelineActions", "ActionEvents", "Events"]);
         for (const act of arrayLikeToJs(directActions)) {
             if (act) actions.push({ tl, act });
         }
         const tracks = readProp(tl, ["Tracks", "ActionTracks", "Sections"]);
         for (const tr of arrayLikeToJs(tracks)) {
             if (!tr) continue;
-            const nested = readProp(tr, ["Actions", "Items", "Events"]);
+            const nested = readProp(tr, ["Actions", "Items", "Events", "ActionEvents"]);
             for (const act of arrayLikeToJs(nested)) {
                 if (act) actions.push({ tl, act });
             }
@@ -270,6 +273,7 @@ function createEnemyScanner(logger) {
     const rolledAttacks = new Map();
     const enemyCooldownUntil = new Map();
     let globalCooldownUntil = 0;
+    let loggedScanProbe = false;
 
     function pruneCaches(nowMs) {
         if (rolledAttacks.size > 256) {
@@ -288,6 +292,7 @@ function createEnemyScanner(logger) {
         rolledAttacks.clear();
         enemyCooldownUntil.clear();
         globalCooldownUntil = 0;
+        loggedScanProbe = false;
     }
 
     function notifySlowMoEnded(nowMs) {
@@ -299,9 +304,7 @@ function createEnemyScanner(logger) {
         if (nowMs < globalCooldownUntil) return null;
 
         pruneCaches(nowMs);
-        const UE = getUE();
-        const charClass = UE && (UE.PBZCharacter ? UE.PBZCharacter.StaticClass?.() : null)
-            || (UE && UE.Character ? UE.Character.StaticClass?.() : null);
+        const charClass = safeStaticClass("PBZCharacter") || safeStaticClass("Character");
         if (!charClass) return null;
 
         const actors = getAllActorsOfClass(world, charClass);
@@ -318,69 +321,68 @@ function createEnemyScanner(logger) {
             const asc = getAbilitySystemComponent(actor);
             if (!asc) continue;
 
-            const specs = typeof asc.GetActivatableAbilities === "function"
-                ? arrayLikeToJs(asc.GetActivatableAbilities())
-                : arrayLikeToJs(readProp(asc, ["ActivatableAbilities"]));
+            const specs = getAbilitySpecs(asc);
+            if (!loggedScanProbe && logger) {
+                loggedScanProbe = true;
+                logger.event("PROBE", "Enemy sample=" + actorKey + " cls=" + safeClassName(actor) + " specs=" + specs.length);
+            }
 
             for (let sIdx = 0; sIdx < specs.length; sIdx++) {
                 const spec = specs[sIdx];
-                if (!spec) continue;
-                const active = readProp(spec, ["ActiveCount", "bIsActive", "IsActive"]);
-                const isActive = typeof active === "number" ? active > 0 : !!active ||
-                    (typeof spec.IsActive === "function" && !!spec.IsActive());
-                if (!isActive) continue;
+                if (!isAbilitySpecActive(spec)) continue;
 
-                const abilityObj = readProp(spec, ["PrimaryInstance", "AbilityInstance", "Ability"]);
-                if (!isValidUObject(abilityObj)) continue;
+                const instances = getSpecAbilityInstances(spec);
+                for (let iIdx = 0; iIdx < instances.length; iIdx++) {
+                    const abilityObj = instances[iIdx];
+                    const abKey = actorKey + ":" + (safeClassName(abilityObj) || safeName(abilityObj)) + ":" + sIdx + ":" + iIdx;
+                    const cand = inspectAbilityCandidate(abilityObj, abKey);
+                    if (!cand) continue;
 
-                const abKey = actorKey + ":" + (safeClassName(abilityObj) || safeName(abilityObj)) + ":" + sIdx;
-                const cand = inspectAbilityCandidate(abilityObj, abKey);
-                if (!cand) continue;
+                    const { rateStr, prob, leadMs } = getRateAndProb(cfg, cand.color);
+                    if (!rateStr || rateStr === "Off") continue;
+                    const rate = Number(rateStr);
+                    if (!Number.isFinite(rate) || rate <= 0 || rate >= 1) continue;
 
-                const { rateStr, prob, leadMs } = getRateAndProb(cfg, cand.color);
-                if (!rateStr || rateStr === "Off") continue;
-                const rate = Number(rateStr);
-                if (!Number.isFinite(rate) || rate <= 0 || rate >= 1) continue;
+                    const leadSec = (Number(leadMs) || 0) / 1000;
+                    const rawTrigger = cand.judgeAt - leadSec;
+                    const triggerAt = cand.glowAt !== null ? Math.max(cand.glowAt, rawTrigger) : rawTrigger;
+                    if (cand.elapsed + 0.005 < triggerAt) continue;
 
-                const leadSec = (Number(leadMs) || 0) / 1000;
-                const rawTrigger = cand.judgeAt - leadSec;
-                const triggerAt = cand.glowAt !== null ? Math.max(cand.glowAt, rawTrigger) : rawTrigger;
-                if (cand.elapsed + 0.005 < triggerAt) continue;
+                    if (rolledAttacks.has(cand.attackId)) continue;
+                    rolledAttacks.set(cand.attackId, nowMs);
 
-                if (rolledAttacks.has(cand.attackId)) continue;
-                rolledAttacks.set(cand.attackId, nowMs);
+                    if (prob <= 0 || (prob < 100 && Math.random() * 100 >= prob)) {
+                        if (logger) logger.event("SCAN", "Skipped by probability (" + prob + "%) " + cand.color);
+                        continue;
+                    }
 
-                if (prob <= 0 || (prob < 100 && Math.random() * 100 >= prob)) {
-                    if (logger) logger.event("SCAN", "Skipped by probability (" + prob + "%) " + cand.color);
-                    continue;
-                }
-
-                const remainToJudge = Math.max(0, cand.judgeAt - cand.elapsed);
-                const durationMs = Math.min(
-                    MAX_SLOW_DURATION_MS,
-                    Math.max(cfg.MinSlowMs, Math.round((remainToJudge + 0.2) * 1000 / rate))
-                );
-
-                enemyCooldownUntil.set(actorKey, nowMs + RETRIGGER_COOLDOWN_MS);
-                if (logger) {
-                    logger.event(
-                        "SCAN",
-                        "Trigger color=" + cand.color
-                        + " src=" + cand.source
-                        + " rate=" + rate
-                        + " remain=" + Math.round(remainToJudge * 1000) + "ms"
-                        + " lead=" + leadMs + "ms"
-                        + " slowMs=" + durationMs
+                    const remainToJudge = Math.max(0, cand.judgeAt - cand.elapsed);
+                    const durationMs = Math.min(
+                        MAX_SLOW_DURATION_MS,
+                        Math.max(cfg.MinSlowMs, Math.round((remainToJudge + 0.2) * 1000 / rate))
                     );
-                }
 
-                return {
-                    color: cand.color,
-                    rate,
-                    durationMs,
-                    enemy: actorKey,
-                    remainToJudgeSec: remainToJudge
-                };
+                    enemyCooldownUntil.set(actorKey, nowMs + RETRIGGER_COOLDOWN_MS);
+                    if (logger) {
+                        logger.event(
+                            "SCAN",
+                            "Trigger color=" + cand.color
+                            + " src=" + cand.source
+                            + " rate=" + rate
+                            + " remain=" + Math.round(remainToJudge * 1000) + "ms"
+                            + " lead=" + leadMs + "ms"
+                            + " slowMs=" + durationMs
+                        );
+                    }
+
+                    return {
+                        color: cand.color,
+                        rate,
+                        durationMs,
+                        enemy: actorKey,
+                        remainToJudgeSec: remainToJudge
+                    };
+                }
             }
         }
         return null;

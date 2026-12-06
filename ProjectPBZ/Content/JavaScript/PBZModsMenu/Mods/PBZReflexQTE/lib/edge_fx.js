@@ -6,7 +6,7 @@
  * with zero popup text or button icons.
  */
 
-const { getUE, isValidUObject } = require("./ue_utils");
+const { safeUEType, safeStaticClass, isValidUObject } = require("./ue_utils");
 
 const COLOR_PALETTE = {
     red: { R: 1.0, G: 0.16, B: 0.14 },
@@ -47,21 +47,24 @@ function createEdgeFxController(logger) {
         if (hostPc === pc && isValidUObject(hostWidget) && strips.length > 0) return true;
         destroyOverlay();
 
-        const UE = getUE();
-        if (!UE || !UE.UserWidget || !UE.CanvasPanel || !UE.Border) return false;
+        const UserWidgetT = safeUEType("UserWidget");
+        const CanvasT = safeUEType("CanvasPanel");
+        const BorderT = safeUEType("Border");
+        const NewObj = safeUEType("NewObject");
+        const WBL = safeUEType("WidgetBlueprintLibrary");
+        if (!UserWidgetT || !CanvasT || !BorderT) return false;
 
         try {
             let widget = null;
-            if (UE.WidgetBlueprintLibrary && typeof UE.WidgetBlueprintLibrary.Create === "function") {
-                widget = UE.WidgetBlueprintLibrary.Create(pc, UE.UserWidget.StaticClass ? UE.UserWidget.StaticClass() : UE.UserWidget, pc);
-            } else if (typeof UE.NewObject === "function") {
-                widget = UE.NewObject(UE.UserWidget.StaticClass ? UE.UserWidget.StaticClass() : UE.UserWidget, pc);
+            const userWidgetCls = safeStaticClass("UserWidget");
+            if (WBL && typeof WBL.Create === "function") {
+                widget = WBL.Create(pc, userWidgetCls, pc);
+            } else if (typeof NewObj === "function") {
+                widget = NewObj(userWidgetCls, pc);
             }
             if (!isValidUObject(widget)) return false;
 
-            const canvas = UE.NewObject
-                ? UE.NewObject(UE.CanvasPanel.StaticClass ? UE.CanvasPanel.StaticClass() : UE.CanvasPanel, widget)
-                : null;
+            const canvas = typeof NewObj === "function" ? NewObj(safeStaticClass("CanvasPanel"), widget) : null;
             if (!canvas || typeof canvas.AddChildToCanvas !== "function") return false;
 
             if (widget.WidgetTree && "RootWidget" in widget.WidgetTree) {
@@ -71,13 +74,13 @@ function createEdgeFxController(logger) {
             }
 
             const createdStrips = [];
-            const borderCls = UE.Border.StaticClass ? UE.Border.StaticClass() : UE.Border;
+            const borderCls = safeStaticClass("Border");
 
             for (let lIdx = 0; lIdx < LAYER_SPECS.length; lIdx++) {
                 const spec = LAYER_SPECS[lIdx];
                 for (let eIdx = 0; eIdx < EDGE_DEFS.length; eIdx++) {
                     const edge = EDGE_DEFS[eIdx];
-                    const border = UE.NewObject ? UE.NewObject(borderCls, widget) : null;
+                    const border = typeof NewObj === "function" ? NewObj(borderCls, widget) : null;
                     if (!border) continue;
                     const slot = canvas.AddChildToCanvas(border);
                     if (slot) {

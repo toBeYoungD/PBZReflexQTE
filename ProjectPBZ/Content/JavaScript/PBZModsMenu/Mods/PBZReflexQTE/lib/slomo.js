@@ -7,7 +7,7 @@
  * when the subsystem is absent.
  */
 
-const { getUE, isValidUObject } = require("./ue_utils");
+const { safeUEType, safeStaticClass, isValidUObject } = require("./ue_utils");
 
 const SLOMO_TOKEN = "PBZReflexQTE.Slow";
 
@@ -28,23 +28,23 @@ function createSlomoController(logger) {
         cachedWorld = world;
         cachedSub = null;
 
-        const UE = getUE();
-        if (!UE || !UE.SlomoWorldSubsystem) return null;
+        const SlomoClsObj = safeUEType("SlomoWorldSubsystem");
+        if (!SlomoClsObj) return null;
 
         try {
-            const cls = typeof UE.SlomoWorldSubsystem.StaticClass === "function"
-                ? UE.SlomoWorldSubsystem.StaticClass()
-                : UE.SlomoWorldSubsystem;
-            if (UE.SubsystemBlueprintLibrary && typeof UE.SubsystemBlueprintLibrary.GetWorldSubsystem === "function") {
-                const sub = UE.SubsystemBlueprintLibrary.GetWorldSubsystem(world, cls);
+            const cls = safeStaticClass("SlomoWorldSubsystem");
+            const SBL = safeUEType("SubsystemBlueprintLibrary");
+            if (SBL && typeof SBL.GetWorldSubsystem === "function") {
+                const sub = SBL.GetWorldSubsystem(world, cls);
                 if (isValidUObject(sub)) { cachedSub = sub; return sub; }
             }
-            if (UE.GameplayStatics && typeof UE.GameplayStatics.GetWorldSubsystem === "function") {
-                const sub = UE.GameplayStatics.GetWorldSubsystem(world, cls);
+            const GS = safeUEType("GameplayStatics");
+            if (GS && typeof GS.GetWorldSubsystem === "function") {
+                const sub = GS.GetWorldSubsystem(world, cls);
                 if (isValidUObject(sub)) { cachedSub = sub; return sub; }
             }
-            if (typeof UE.SlomoWorldSubsystem.Get === "function") {
-                const sub = UE.SlomoWorldSubsystem.Get(world);
+            if (typeof SlomoClsObj.Get === "function") {
+                const sub = SlomoClsObj.Get(world);
                 if (isValidUObject(sub)) { cachedSub = sub; return sub; }
             }
             if (typeof world.GetSubsystem === "function") {
@@ -57,10 +57,10 @@ function createSlomoController(logger) {
 
     function readGlobalDilation(world) {
         if (!isValidUObject(world)) return 1.0;
-        const UE = getUE();
+        const GS = safeUEType("GameplayStatics");
         try {
-            if (UE && UE.GameplayStatics && typeof UE.GameplayStatics.GetGlobalTimeDilation === "function") {
-                const d = UE.GameplayStatics.GetGlobalTimeDilation(world);
+            if (GS && typeof GS.GetGlobalTimeDilation === "function") {
+                const d = GS.GetGlobalTimeDilation(world);
                 if (Number.isFinite(d) && d > 0) return d;
             }
         } catch (_) {}
@@ -68,21 +68,21 @@ function createSlomoController(logger) {
     }
 
     function applyNative(world, rate) {
-        const UE = getUE();
+        const SlomoClsObj = safeUEType("SlomoWorldSubsystem");
         const sub = resolveSubsystem(world);
         if (sub && typeof sub.ApplySlomo === "function") {
             sub.ApplySlomo(SLOMO_TOKEN, rate);
             return "subsystem";
         }
-        if (UE && UE.SlomoWorldSubsystem && typeof UE.SlomoWorldSubsystem.ApplySlomo === "function") {
-            UE.SlomoWorldSubsystem.ApplySlomo(world, SLOMO_TOKEN, rate);
+        if (SlomoClsObj && typeof SlomoClsObj.ApplySlomo === "function") {
+            SlomoClsObj.ApplySlomo(world, SLOMO_TOKEN, rate);
             return "static";
         }
         return "";
     }
 
     function clearNative(world) {
-        const UE = getUE();
+        const SlomoClsObj = safeUEType("SlomoWorldSubsystem");
         const sub = resolveSubsystem(world);
         try {
             if (sub) {
@@ -90,9 +90,9 @@ function createSlomoController(logger) {
                 if (typeof sub.ClearSlomo === "function") { sub.ClearSlomo(SLOMO_TOKEN); return true; }
                 if (typeof sub.ApplySlomo === "function") { sub.ApplySlomo(SLOMO_TOKEN, 1.0); return true; }
             }
-            if (UE && UE.SlomoWorldSubsystem) {
-                if (typeof UE.SlomoWorldSubsystem.RemoveSlomo === "function") { UE.SlomoWorldSubsystem.RemoveSlomo(world, SLOMO_TOKEN); return true; }
-                if (typeof UE.SlomoWorldSubsystem.ApplySlomo === "function") { UE.SlomoWorldSubsystem.ApplySlomo(world, SLOMO_TOKEN, 1.0); return true; }
+            if (SlomoClsObj) {
+                if (typeof SlomoClsObj.RemoveSlomo === "function") { SlomoClsObj.RemoveSlomo(world, SLOMO_TOKEN); return true; }
+                if (typeof SlomoClsObj.ApplySlomo === "function") { SlomoClsObj.ApplySlomo(world, SLOMO_TOKEN, 1.0); return true; }
             }
         } catch (_) {}
         return false;
@@ -118,15 +118,15 @@ function createSlomoController(logger) {
                 logger.info("Slomo channel active via SlomoWorldSubsystem (" + mode + ")");
             }
         } else {
-            const UE = getUE();
+            const GS = safeUEType("GameplayStatics");
             usedFallback = true;
             if (loggedMode !== "fallback" && logger) {
                 loggedMode = "fallback";
                 logger.info("SlomoWorldSubsystem unavailable; using SetGlobalTimeDilation fallback");
             }
             try {
-                if (UE && UE.GameplayStatics && typeof UE.GameplayStatics.SetGlobalTimeDilation === "function") {
-                    UE.GameplayStatics.SetGlobalTimeDilation(world, appliedRate);
+                if (GS && typeof GS.SetGlobalTimeDilation === "function") {
+                    GS.SetGlobalTimeDilation(world, appliedRate);
                 }
             } catch (_) {}
         }
@@ -146,11 +146,11 @@ function createSlomoController(logger) {
             return false;
         }
         if (usedFallback) {
-            const UE = getUE();
+            const GS = safeUEType("GameplayStatics");
             try {
                 const cur = readGlobalDilation(world);
-                if (cur > activeRate + 0.02 && UE && UE.GameplayStatics && typeof UE.GameplayStatics.SetGlobalTimeDilation === "function") {
-                    UE.GameplayStatics.SetGlobalTimeDilation(world, activeRate);
+                if (cur > activeRate + 0.02 && GS && typeof GS.SetGlobalTimeDilation === "function") {
+                    GS.SetGlobalTimeDilation(world, activeRate);
                 }
             } catch (_) {}
         }
@@ -164,10 +164,10 @@ function createSlomoController(logger) {
         if (isValidUObject(world)) {
             const clearedNative = clearNative(world);
             if (!clearedNative || usedFallback) {
-                const UE = getUE();
+                const GS = safeUEType("GameplayStatics");
                 try {
-                    if (UE && UE.GameplayStatics && typeof UE.GameplayStatics.SetGlobalTimeDilation === "function") {
-                        UE.GameplayStatics.SetGlobalTimeDilation(world, 1.0);
+                    if (GS && typeof GS.SetGlobalTimeDilation === "function") {
+                        GS.SetGlobalTimeDilation(world, 1.0);
                     }
                 } catch (_) {}
             }

@@ -153,7 +153,7 @@ function createMockEnv() {
         SetBrushColor(c) { this.BrushColor = c; }
     }
 
-    const UE = {
+    const rawUE = {
         KismetSystemLibrary: {
             IsValid: (o) => !!o && o.__invalid !== true,
             GetProjectContentDirectory: () => "C:/PBZ/ProjectPBZ/Content/",
@@ -202,9 +202,23 @@ function createMockEnv() {
         UserWidget: MockUserWidget,
         CanvasPanel: MockCanvasPanel,
         Border: MockBorder,
-        NewObject: (cls) => new cls(),
-        __GlobalCombatConfigs: [combatConfig],
-        __PerfectDashCDO: perfectDashCdo
+        NewObject: (cls) => new cls()
+    };
+
+    // Strict Puerts Proxy: accessing any unknown UE.<Prop> throws exactly like Puerts UE5!
+    const UE = new Proxy(rawUE, {
+        get(target, prop) {
+            if (typeof prop === "symbol" || prop === "then") return target[prop];
+            if (!Object.prototype.hasOwnProperty.call(target, prop)) {
+                throw new Error("can not find type:" + String(prop));
+            }
+            return target[prop];
+        }
+    });
+
+    globalThis.__PBZReflexTestHooks = {
+        globalCombatConfigs: [combatConfig],
+        perfectDashCdo
     };
 
     const puerts = {
@@ -773,6 +787,80 @@ function runSuite() {
             const keys = Object.keys(env.files).filter((k) => k.includes("PBZReflexQTE-"));
             assert.ok(keys.length >= 1);
             assert.ok(env.files[keys[keys.length - 1]].includes("[PBZReflexQTE] [INFO] Smoke log entry"));
+        });
+
+        // 20. Strict Puerts Proxy + real UE5 ActivatableAbilities.Items / NonReplicatedInstances
+        test("20. Strict Puerts UE Proxy never throws on missing types & parses GAS ActivatableAbilities.Items", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const sw = switchMod.createSwitchInvulnManager(null);
+            const cfg = configMod.createDefaults();
+            env.actorsInWorld.length = 0;
+
+            const darkTl = {
+                CurrentTime: 0.98,
+                Actions: [{
+                    GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }),
+                    GetName: () => "BulletAction",
+                    StartTime: 1.00,
+                    Duration: 0.15,
+                    DeflectBulletType: 4
+                }]
+            };
+            env.actorsInWorld.push({
+                GetName: () => "Boss_RealGAS",
+                GetClass: () => ({ GetName: () => "BP_Boss_C" }),
+                ActorLocation: { X: 200, Y: 0, Z: 0 },
+                TeamId: 2,
+                AbilitySystemComponent: {
+                    GetName: () => "BossASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 1,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Boss_Black_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Boss_Black_C" }),
+                                Timeline: darkTl
+                            }]
+                        }]
+                    }
+                }
+            });
+
+            const res = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 95000);
+            assert.ok(res && res.color === "dark");
+
+            // Also verify NonReplicatedInstances on player ActivatableAbilities.Items for switch_invuln
+            const invStart = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.0, Duration: 0.396 };
+            const invPerf = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.414, Duration: 1.2 };
+            const spPerf = { GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }), StartTime: 0.414, Duration: 1.0 };
+            const realGasPlayer = {
+                GetName: () => "Player_RealGAS",
+                GetClass: () => ({ GetName: () => "PBZ_Hun_Character_C" }),
+                AbilitySystemComponent: {
+                    GetName: () => "PlayerASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 0,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Hun_BaiYing_SWT_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Hun_BaiYing_SWT_C" }),
+                                Timeline: {
+                                    GetName: () => "TL_BaiYing_SWT",
+                                    SequenceLength: 2.5,
+                                    Actions: [invStart, invPerf, spPerf]
+                                }
+                            }]
+                        }]
+                    }
+                }
+            };
+            sw.tick(realGasPlayer, true, 96000);
+            assert.ok(Math.abs(invStart.Duration - 0.414) < 0.001);
+            assert.ok(Math.abs((invPerf.StartTime + invPerf.Duration) - 2.5) < 0.001);
+            sw.restoreAll();
+            env.actorsInWorld.length = 0;
         });
 
         for (const line of results) console.log(line);

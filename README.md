@@ -12,6 +12,10 @@
 
 ## 更新日志
 
+### v1.0.2（真机 UE5 Proxy 与 GAS 容器兼容修复）
+- 修复实机 Puerts 运行时 `UE` Proxy 在访问未注册属性时抛出 `can not find type:...` 异常中断 `step()` 循环的严重问题（全面改用 `safeUEType` / `safeStaticClass` 安全封装，并在离线单元测试引入严格 Proxy 模拟防回归）。
+- 修复真机 UE5 `UAbilitySystemComponent.ActivatableAbilities.Items` 及 `NonReplicatedInstances` / `ReplicatedInstances` 容器遍历，确保实机敌人红/蓝/黑光招式扫描、玩家切武/格挡提前退出与全武器切武无敌修正稳定触发。
+
 ### v1.0.1（开箱即用优化）
 - 修复部分系统环境下（如游戏安装在 `C:\Program Files (x86)\Steam\` 受 UAC 保护时）F9 菜单右侧出现「尚未保存：无法写入设置文件」提示的问题：现默认通过 `PBZModsMenu` 的 `store: "saved"` 机制，将配置自动保存至用户本地可写目录 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.ini`。
 - 发布包精简为单文件夹开箱即用结构，直接解压合并至游戏根目录即可生效，旧版 `~mods\PBZReflexQTE.ini` 也会自动迁移读取。
@@ -51,14 +55,14 @@
 
 ### 手动安装（一键解压即用）
 1. 关闭游戏。
-2. 前往 [Releases](https://github.com/toBeYoungD/PBZReflexQTE/releases) 下载 `PBZReflexQTE-1.0.1.zip` 并解压。
+2. 前往 [Releases](https://github.com/toBeYoungD/PBZReflexQTE/releases) 下载 `PBZReflexQTE-1.0.2.zip` 并解压。
 3. 将压缩包内的 `ProjectPBZ` 文件夹整体复制到游戏根目录（例如 `C:\Program Files (x86)\Steam\steamapps\common\PBZ\`），合并后存在：
    - `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\main.js`（及 `lib\*.js`）
 4. 启动游戏，按 **F9 → Mods Menu → 瞬影反应辅助（Reflex QTE Assist）** 即可实时调节并自动保存到本地目录，无需手动复制 `.ini` 文件！
 
 ### Vortex 安装
 1. 在 Vortex 中选择 *Phantom Blade Zero*。
-2. 将 `PBZReflexQTE-1.0.1.zip` 拖入 Mods 列表安装、启用并点击 Deploy。
+2. 将 `PBZReflexQTE-1.0.2.zip` 拖入 Mods 列表安装、启用并点击 Deploy。
 
 ### 卸载方法
 关闭游戏后删除 `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\` 即可（若曾修改并保存配置，可选删 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.ini`）。

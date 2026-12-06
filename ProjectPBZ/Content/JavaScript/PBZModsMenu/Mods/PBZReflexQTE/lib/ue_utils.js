@@ -11,6 +11,31 @@ function getUE() {
     return require("ue");
 }
 
+function getTestHooks() {
+    return globalThis.__PBZReflexTestHooks || null;
+}
+
+function safeUEType(name) {
+    if (!name) return undefined;
+    try {
+        const UE = getUE();
+        return UE ? UE[name] : undefined;
+    } catch (_) {
+        return undefined;
+    }
+}
+
+function safeStaticClass(name) {
+    const typeObj = safeUEType(name);
+    if (!typeObj) return undefined;
+    try {
+        if (typeof typeObj.StaticClass === "function") {
+            return typeObj.StaticClass();
+        }
+    } catch (_) {}
+    return typeObj;
+}
+
 function getPuerts() {
     if (globalThis.__PBZReflexTestPuerts) return globalThis.__PBZReflexTestPuerts;
     return require("puerts");
@@ -19,9 +44,9 @@ function getPuerts() {
 function isValidUObject(obj) {
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return false;
     try {
-        const UE = getUE();
-        if (UE && UE.KismetSystemLibrary && typeof UE.KismetSystemLibrary.IsValid === "function") {
-            return !!UE.KismetSystemLibrary.IsValid(obj);
+        const K = safeUEType("KismetSystemLibrary");
+        if (K && typeof K.IsValid === "function") {
+            return !!K.IsValid(obj);
         }
     } catch (_) {
         return false;
@@ -60,9 +85,9 @@ function safeClassName(obj) {
 function safePathName(obj) {
     if (!obj) return "";
     try {
-        const UE = getUE();
-        if (UE && UE.KismetSystemLibrary && typeof UE.KismetSystemLibrary.GetPathName === "function") {
-            return String(UE.KismetSystemLibrary.GetPathName(obj) || "");
+        const K = safeUEType("KismetSystemLibrary");
+        if (K && typeof K.GetPathName === "function") {
+            return String(K.GetPathName(obj) || "");
         }
         if (typeof obj.GetPathName === "function") return String(obj.GetPathName() || "");
     } catch (_) {}
@@ -81,7 +106,7 @@ function getGameInstance() {
 }
 
 function getWorld(giOverride) {
-    const UE = getUE();
+    const GS = safeUEType("GameplayStatics");
     const gi = giOverride || getGameInstance();
     if (!gi) return undefined;
     try {
@@ -91,8 +116,8 @@ function getWorld(giOverride) {
         }
     } catch (_) {}
     try {
-        if (UE && UE.GameplayStatics && typeof UE.GameplayStatics.GetPlayerController === "function") {
-            const pc = UE.GameplayStatics.GetPlayerController(gi, 0);
+        if (GS && typeof GS.GetPlayerController === "function") {
+            const pc = GS.GetPlayerController(gi, 0);
             if (isValidUObject(pc) && typeof pc.GetWorld === "function") {
                 const w = pc.GetWorld();
                 if (isValidUObject(w)) return w;
@@ -103,11 +128,11 @@ function getWorld(giOverride) {
 }
 
 function getPlayerController(worldOrGi) {
-    const UE = getUE();
+    const GS = safeUEType("GameplayStatics");
     const ctx = worldOrGi || getWorld() || getGameInstance();
-    if (!ctx || !UE || !UE.GameplayStatics) return undefined;
+    if (!ctx || !GS) return undefined;
     try {
-        const pc = UE.GameplayStatics.GetPlayerController(ctx, 0);
+        const pc = GS.GetPlayerController(ctx, 0);
         return isValidUObject(pc) ? pc : undefined;
     } catch (_) {
         return undefined;
@@ -115,12 +140,12 @@ function getPlayerController(worldOrGi) {
 }
 
 function getPlayerCharacter(worldOrGi) {
-    const UE = getUE();
+    const GS = safeUEType("GameplayStatics");
     const ctx = worldOrGi || getWorld() || getGameInstance();
-    if (!ctx || !UE || !UE.GameplayStatics) return undefined;
+    if (!ctx || !GS) return undefined;
     try {
-        if (typeof UE.GameplayStatics.GetPlayerCharacter === "function") {
-            const ch = UE.GameplayStatics.GetPlayerCharacter(ctx, 0);
+        if (typeof GS.GetPlayerCharacter === "function") {
+            const ch = GS.GetPlayerCharacter(ctx, 0);
             if (isValidUObject(ch)) return ch;
         }
     } catch (_) {}
@@ -137,9 +162,9 @@ function getPlayerCharacter(worldOrGi) {
 function getGameTimeSeconds(world) {
     if (!world) return 0;
     try {
-        const UE = getUE();
-        if (UE && UE.GameplayStatics && typeof UE.GameplayStatics.GetTimeSeconds === "function") {
-            const t = UE.GameplayStatics.GetTimeSeconds(world);
+        const GS = safeUEType("GameplayStatics");
+        if (GS && typeof GS.GetTimeSeconds === "function") {
+            const t = GS.GetTimeSeconds(world);
             if (Number.isFinite(t)) return t;
         }
     } catch (_) {}
@@ -209,14 +234,66 @@ function arrayLikeToJs(container) {
     return [];
 }
 
-function readLocalText(fullPath) {
-    const UE = getUE();
-    const puerts = getPuerts();
-    if (!fullPath || !UE || !UE.BlueprintPathsLibrary || !UE.EasyCsv || !puerts) return undefined;
+function getAbilitySpecs(asc) {
+    if (!isValidUObject(asc)) return [];
     try {
-        if (!UE.BlueprintPathsLibrary.FileExists(fullPath)) return undefined;
+        if (typeof asc.GetActivatableAbilities === "function") {
+            const res = arrayLikeToJs(asc.GetActivatableAbilities());
+            if (res.length) return res;
+        }
+    } catch (_) {}
+    try {
+        const container = readProp(asc, ["ActivatableAbilities", "ActivatableAbilitySpecs"]);
+        if (container) {
+            const items = readProp(container, ["Items"]);
+            if (items) {
+                const res = arrayLikeToJs(items);
+                if (res.length) return res;
+            }
+            const direct = arrayLikeToJs(container);
+            if (direct.length) return direct;
+        }
+    } catch (_) {}
+    return [];
+}
+
+function getSpecAbilityInstances(spec) {
+    if (!spec) return [];
+    const seen = new Set();
+    const out = [];
+    const addIfValid = (obj) => {
+        if (!isValidUObject(obj) || seen.has(obj)) return;
+        seen.add(obj);
+        out.push(obj);
+    };
+
+    addIfValid(readProp(spec, ["PrimaryInstance", "AbilityInstance"]));
+    for (const inst of arrayLikeToJs(readProp(spec, ["NonReplicatedInstances"]))) addIfValid(inst);
+    for (const inst of arrayLikeToJs(readProp(spec, ["ReplicatedInstances"]))) addIfValid(inst);
+    addIfValid(readProp(spec, ["Ability"]));
+    return out;
+}
+
+function isAbilitySpecActive(spec) {
+    if (!spec) return false;
+    try {
+        const activeProp = readProp(spec, ["ActiveCount", "bIsActive", "IsActive"]);
+        if (typeof activeProp === "number") return activeProp > 0;
+        if (activeProp) return true;
+        if (typeof spec.IsActive === "function") return !!spec.IsActive();
+    } catch (_) {}
+    return false;
+}
+
+function readLocalText(fullPath) {
+    const BPL = safeUEType("BlueprintPathsLibrary");
+    const EasyCsv = safeUEType("EasyCsv");
+    const puerts = getPuerts();
+    if (!fullPath || !BPL || !EasyCsv || !puerts) return undefined;
+    try {
+        if (!BPL.FileExists(fullPath)) return undefined;
         const outRef = puerts.$ref("");
-        if (!UE.EasyCsv.LoadStringFromLocalFile(fullPath, outRef)) return undefined;
+        if (!EasyCsv.LoadStringFromLocalFile(fullPath, outRef)) return undefined;
         return String(puerts.$unref(outRef));
     } catch (_) {
         return undefined;
@@ -224,22 +301,21 @@ function readLocalText(fullPath) {
 }
 
 function writeLocalText(fullPath, content) {
-    const UE = getUE();
-    if (!fullPath || !UE || !UE.EasyCsv || typeof UE.EasyCsv.SaveStringToFileWithFullPath !== "function") {
+    const EasyCsv = safeUEType("EasyCsv");
+    if (!fullPath || !EasyCsv || typeof EasyCsv.SaveStringToFileWithFullPath !== "function") {
         return false;
     }
     try {
-        return !!UE.EasyCsv.SaveStringToFileWithFullPath(String(content), fullPath);
+        return !!EasyCsv.SaveStringToFileWithFullPath(String(content), fullPath);
     } catch (_) {
         return false;
     }
 }
 
 function resolveModsConfigPath(filename) {
-    const UE = getUE();
-    if (!UE || !UE.KismetSystemLibrary) return undefined;
+    const K = safeUEType("KismetSystemLibrary");
+    if (!K) return undefined;
     try {
-        const K = UE.KismetSystemLibrary;
         const contentDir = String(K.GetProjectContentDirectory() || "").replace(/[\\/]?$/, "/");
         return String(K.ConvertToAbsolutePath(contentDir + "Paks/~mods/" + filename));
     } catch (_) {
@@ -248,10 +324,9 @@ function resolveModsConfigPath(filename) {
 }
 
 function resolveSavedFilePath(filename) {
-    const UE = getUE();
-    if (!UE || !UE.KismetSystemLibrary) return undefined;
+    const K = safeUEType("KismetSystemLibrary");
+    if (!K) return undefined;
     try {
-        const K = UE.KismetSystemLibrary;
         const savedDir = String(K.GetProjectSavedDirectory() || "").replace(/[\\/]?$/, "/");
         return String(K.ConvertToAbsolutePath(savedDir + filename));
     } catch (_) {
@@ -262,21 +337,27 @@ function resolveSavedFilePath(filename) {
 function toLocalizedText(text) {
     if (!text) return "";
     try {
-        const UE = getUE();
-        if (UE && UE.KismetTextLibrary && typeof UE.KismetTextLibrary.Conv_StringToText === "function") {
-            return UE.KismetTextLibrary.Conv_StringToText(String(text));
+        const KTL = safeUEType("KismetTextLibrary");
+        if (KTL && typeof KTL.Conv_StringToText === "function") {
+            return KTL.Conv_StringToText(String(text));
         }
     } catch (_) {}
     return String(text);
 }
 
 function getAllActorsOfClass(world, cls) {
-    const UE = getUE();
+    const GS = safeUEType("GameplayStatics");
     const puerts = getPuerts();
-    if (!world || !cls || !UE || !UE.GameplayStatics || !puerts) return [];
+    if (!world || !cls || !GS || !puerts) return [];
     try {
-        const ref = puerts.$ref(UE.NewArray ? UE.NewArray(UE.Actor || cls) : []);
-        UE.GameplayStatics.GetAllActorsOfClass(world, cls, ref);
+        const NewArray = safeUEType("NewArray");
+        const elemType = safeUEType("Actor") || cls;
+        let container = [];
+        if (typeof NewArray === "function") {
+            try { container = NewArray(elemType); } catch (_) { container = []; }
+        }
+        const ref = puerts.$ref(container);
+        GS.GetAllActorsOfClass(world, cls, ref);
         return arrayLikeToJs(puerts.$unref(ref));
     } catch (_) {
         return [];
@@ -284,13 +365,19 @@ function getAllActorsOfClass(world, cls) {
 }
 
 function getAllObjectsOfClass(cls) {
-    const UE = getUE();
+    const GS = safeUEType("GameplayStatics");
     const puerts = getPuerts();
-    if (!cls || !UE || !UE.GameplayStatics || !puerts) return [];
+    if (!cls || !GS || !puerts) return [];
     try {
-        if (typeof UE.GameplayStatics.GetAllObjectsOfClass === "function") {
-            const ref = puerts.$ref(UE.NewArray ? UE.NewArray(UE.Object || cls) : []);
-            UE.GameplayStatics.GetAllObjectsOfClass(cls, ref);
+        if (typeof GS.GetAllObjectsOfClass === "function") {
+            const NewArray = safeUEType("NewArray");
+            const elemType = safeUEType("Object") || cls;
+            let container = [];
+            if (typeof NewArray === "function") {
+                try { container = NewArray(elemType); } catch (_) { container = []; }
+            }
+            const ref = puerts.$ref(container);
+            GS.GetAllObjectsOfClass(cls, ref);
             return arrayLikeToJs(puerts.$unref(ref));
         }
     } catch (_) {}
@@ -298,19 +385,41 @@ function getAllObjectsOfClass(cls) {
 }
 
 function loadClassSafe(pathStr) {
-    const UE = getUE();
-    if (!UE || !pathStr) return undefined;
+    if (!pathStr) return undefined;
     try {
-        if (typeof UE.Class?.Load === "function") {
-            const loaded = UE.Class.Load(pathStr);
+        const Cls = safeUEType("Class");
+        if (Cls && typeof Cls.Load === "function") {
+            const loaded = Cls.Load(pathStr);
             if (loaded) return loaded;
         }
     } catch (_) {}
     try {
-        if (UE.KismetSystemLibrary && typeof UE.KismetSystemLibrary.LoadClassAsset_Blocking === "function") {
-            const ref = UE.KismetSystemLibrary.Conv_SoftClassPathToSoftClassRef ?
-                UE.KismetSystemLibrary.Conv_SoftClassPathToSoftClassRef(pathStr) : pathStr;
-            const loaded = UE.KismetSystemLibrary.LoadClassAsset_Blocking(ref);
+        const K = safeUEType("KismetSystemLibrary");
+        if (K && typeof K.LoadClassAsset_Blocking === "function") {
+            const ref = typeof K.Conv_SoftClassPathToSoftClassRef === "function"
+                ? K.Conv_SoftClassPathToSoftClassRef(pathStr) : pathStr;
+            const loaded = K.LoadClassAsset_Blocking(ref);
+            if (loaded) return loaded;
+        }
+    } catch (_) {}
+    return undefined;
+}
+
+function loadAssetSafe(pathStr) {
+    if (!pathStr) return undefined;
+    try {
+        const Obj = safeUEType("Object");
+        if (Obj && typeof Obj.Load === "function") {
+            const loaded = Obj.Load(pathStr);
+            if (loaded) return loaded;
+        }
+    } catch (_) {}
+    try {
+        const K = safeUEType("KismetSystemLibrary");
+        if (K && typeof K.LoadAsset_Blocking === "function") {
+            const ref = typeof K.Conv_SoftObjectPathToSoftObjectRef === "function"
+                ? K.Conv_SoftObjectPathToSoftObjectRef(pathStr) : pathStr;
+            const loaded = K.LoadAsset_Blocking(ref);
             if (loaded) return loaded;
         }
     } catch (_) {}
@@ -319,6 +428,9 @@ function loadClassSafe(pathStr) {
 
 module.exports = {
     getUE,
+    getTestHooks,
+    safeUEType,
+    safeStaticClass,
     getPuerts,
     isValidUObject,
     safeName,
@@ -333,6 +445,9 @@ module.exports = {
     writeProp,
     getAbilitySystemComponent,
     arrayLikeToJs,
+    getAbilitySpecs,
+    getSpecAbilityInstances,
+    isAbilitySpecActive,
     readLocalText,
     writeLocalText,
     resolveModsConfigPath,
@@ -340,5 +455,6 @@ module.exports = {
     toLocalizedText,
     getAllActorsOfClass,
     getAllObjectsOfClass,
-    loadClassSafe
+    loadClassSafe,
+    loadAssetSafe
 };

@@ -22,7 +22,9 @@ const {
     readProp,
     writeProp,
     getAbilitySystemComponent,
-    arrayLikeToJs
+    arrayLikeToJs,
+    getAbilitySpecs,
+    getSpecAbilityInstances
 } = require("./ue_utils");
 
 const START_FIELDS = ["StartTime", "BeginTime", "TriggerTime", "Time"];
@@ -47,35 +49,31 @@ function collectPlayerSwitchTimelines(player) {
     const asc = getAbilitySystemComponent(player);
     if (!asc) return out;
 
-    const specs = typeof asc.GetActivatableAbilities === "function"
-        ? arrayLikeToJs(asc.GetActivatableAbilities())
-        : arrayLikeToJs(readProp(asc, ["ActivatableAbilities"]));
-
+    const specs = getAbilitySpecs(asc);
     const seen = new Set();
 
     for (let sIdx = 0; sIdx < specs.length; sIdx++) {
         const spec = specs[sIdx];
-        if (!spec) continue;
-        const ability = readProp(spec, ["PrimaryInstance", "AbilityInstance", "Ability"]);
-        if (!isValidUObject(ability)) continue;
+        const instances = getSpecAbilityInstances(spec);
+        for (const ability of instances) {
+            const abName = safeClassName(ability) + " " + safeName(ability);
+            if (!/_SWT/i.test(abName)) continue;
 
-        const abName = safeClassName(ability) + " " + safeName(ability);
-        if (!/_SWT/i.test(abName)) continue;
+            const tlCandidates = [];
+            const direct = readProp(ability, ["Timeline", "LGATimeline", "ActionTimeline"]);
+            if (direct) tlCandidates.push(direct);
+            for (const tl of arrayLikeToJs(readProp(ability, ["Timelines", "TimelineList"]))) {
+                if (tl) tlCandidates.push(tl);
+            }
 
-        const tlCandidates = [];
-        const direct = readProp(ability, ["Timeline", "LGATimeline", "ActionTimeline"]);
-        if (direct) tlCandidates.push(direct);
-        for (const tl of arrayLikeToJs(readProp(ability, ["Timelines", "TimelineList"]))) {
-            if (tl) tlCandidates.push(tl);
-        }
-
-        for (let tIdx = 0; tIdx < tlCandidates.length; tIdx++) {
-            const tl = tlCandidates[tIdx];
-            if (!isValidUObject(tl)) continue;
-            const tlKey = (safeClassName(ability) || abName) + "::" + (safeName(tl) || ("tl" + tIdx));
-            if (seen.has(tlKey)) continue;
-            seen.add(tlKey);
-            out.push({ key: tlKey, tl, ability });
+            for (let tIdx = 0; tIdx < tlCandidates.length; tIdx++) {
+                const tl = tlCandidates[tIdx];
+                if (!isValidUObject(tl)) continue;
+                const tlKey = (safeClassName(ability) || abName) + "::" + (safeName(tl) || ("tl" + tIdx));
+                if (seen.has(tlKey)) continue;
+                seen.add(tlKey);
+                out.push({ key: tlKey, tl, ability });
+            }
         }
     }
     return out;
@@ -123,6 +121,7 @@ function createSwitchInvulnManager(logger) {
     const baselineDurations = new Map();
     const patchedSignatures = new Set();
     let lastScanMs = 0;
+    let loggedProbe = false;
 
     function getOrSaveBaseline(actionKey, action) {
         let rec = baselineDurations.get(actionKey);
@@ -231,6 +230,10 @@ function createSwitchInvulnManager(logger) {
         lastScanMs = nowMs;
 
         const timelines = collectPlayerSwitchTimelines(player);
+        if (!loggedProbe && timelines.length > 0 && logger) {
+            loggedProbe = true;
+            logger.event("PROBE", "SwitchInvuln timelines=" + timelines.length);
+        }
         for (const entry of timelines) {
             processTimeline(entry);
         }

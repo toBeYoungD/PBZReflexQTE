@@ -6,7 +6,15 @@
  * Channel 2: Fresh player GAS counter/dodge/weapon-switch ability activations.
  */
 
-const { isValidUObject, safeClassName, safeName, readProp, getAbilitySystemComponent, arrayLikeToJs } = require("./ue_utils");
+const {
+    isValidUObject,
+    safeClassName,
+    safeName,
+    getAbilitySystemComponent,
+    getAbilitySpecs,
+    getSpecAbilityInstances,
+    isAbilitySpecActive
+} = require("./ue_utils");
 
 const DEFENSE_KEY_NAMES = [
     "RightMouseButton", "LeftMouseButton", "ThumbMouseButton", "ThumbMouseButton2",
@@ -35,21 +43,14 @@ function getActiveAbilityTokens(player) {
     const asc = getAbilitySystemComponent(player);
     if (!asc) return tokens;
 
-    const specs = typeof asc.GetActivatableAbilities === "function"
-        ? arrayLikeToJs(asc.GetActivatableAbilities())
-        : arrayLikeToJs(readProp(asc, ["ActivatableAbilities"]));
-
+    const specs = getAbilitySpecs(asc);
     for (let i = 0; i < specs.length; i++) {
         const spec = specs[i];
-        if (!spec) continue;
-        const activeProp = readProp(spec, ["ActiveCount", "bIsActive", "IsActive"]);
-        const isActive = typeof activeProp === "number" ? activeProp > 0 : !!activeProp ||
-            (typeof spec.IsActive === "function" && !!spec.IsActive());
-        if (!isActive) continue;
-
-        const inst = readProp(spec, ["PrimaryInstance", "AbilityInstance", "Ability"]);
-        const cls = safeClassName(inst || spec);
-        const nm = safeName(inst || spec);
+        if (!isAbilitySpecActive(spec)) continue;
+        const instances = getSpecAbilityInstances(spec);
+        const primary = instances[0] || spec;
+        const cls = safeClassName(primary);
+        const nm = safeName(primary);
         tokens.add((cls || nm) + "#" + i);
     }
     return tokens;
