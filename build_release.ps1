@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.0.2"
+    [string]$Version = "1.0.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,7 +20,7 @@ if (Test-Path $ZipPath) {
     Remove-Item -Force $ZipPath
 }
 
-# Stage plug-and-play Mod script directory (settings auto-save under Saved\PBZModsMenu\Settings\PBZReflexQTE.ini)
+# Stage plug-and-play Mod script directory (settings auto-save under Saved\PBZModsMenu\Settings\PBZReflexQTE.txt)
 $ModRelPath = "ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE"
 $StageModDir = Join-Path $StageDir $ModRelPath
 New-Item -ItemType Directory -Path $StageModDir -Force | Out-Null

@@ -12,8 +12,10 @@ const {
     getPlayerController,
     getPlayerCharacter,
     getGameTimeSeconds,
+    isGamePaused,
     isValidUObject,
-    safeName
+    safeName,
+    safePathName
 } = require("./lib/ue_utils");
 const { createLogger } = require("./lib/logger");
 const { createConfigManager, serializeIni } = require("./lib/config");
@@ -26,7 +28,7 @@ const { createDefenseManager } = require("./lib/defense");
 const { createSwitchInvulnManager } = require("./lib/switch_invuln");
 
 const ACTIVE_TICK_MS = 16;
-const IDLE_TICK_MS = 32;
+const IDLE_TICK_MS = 16;
 const PERF_WINDOW_MS = 60000;
 
 function createRuntime() {
@@ -44,9 +46,9 @@ function createRuntime() {
     let timerId = null;
     let lastWorld = null;
     let lastWorldName = "";
+    let lastPlayerPath = "";
     let lastGameTime = -1;
 
-    // 60s lightweight profiler counters
     let perfWindowStart = Date.now();
     let perfTicks = 0;
     let perfSumMs = 0;
@@ -55,20 +57,23 @@ function createRuntime() {
     let perfEarlyExits = 0;
 
     function resetRuntimeStateOnWorldShift(world, reason) {
-        if (slomo.isActive()) {
+        if (slomo.isActive() && isValidUObject(lastWorld)) {
             slomo.release(lastWorld, reason);
             scanner.notifySlowMoEnded(Date.now());
         }
         slomo.resetWorld();
+        if (isValidUObject(world)) {
+            slomo.clearLeftoverSlow(world);
+        }
         scanner.clearState();
         earlyExit.reset();
-        edgeFx.hide();
-        if (lastWorld && lastWorld !== world) {
-            edgeFx.destroyOverlay();
-        }
-        defense.restoreAll(getPlayerCharacter(world));
+        edgeFx.cancel(true);
+        edgeFx.destroyOverlay();
+        defense.resetForWorldChange();
+        switchInvuln.resetForWorldChange();
         lastWorld = world || null;
-        lastWorldName = world ? safeName(world) : "";
+        lastWorldName = world ? (safePathName(world) || safeName(world)) : "";
+        lastPlayerPath = "";
         lastGameTime = world ? getGameTimeSeconds(world) : -1;
         logger.event("WORLD", "Reset runtime state (" + reason + ") world=" + (lastWorldName || "none"));
     }
@@ -99,7 +104,7 @@ function createRuntime() {
 
             const cfg = configMgr.get();
             const world = getWorld();
-            const worldName = world ? safeName(world) : "";
+            const worldName = world ? (safePathName(world) || safeName(world)) : "";
             const gameTime = world ? getGameTimeSeconds(world) : 0;
 
             if (!isValidUObject(world)) {
@@ -113,7 +118,6 @@ function createRuntime() {
                 resetRuntimeStateOnWorldShift(world, "world-changed");
                 return;
             } else if (lastGameTime >= 0 && gameTime + 0.25 < lastGameTime) {
-                // Same-map save reload or rewind detected
                 resetRuntimeStateOnWorldShift(world, "clock-rollback");
                 return;
             }
@@ -121,38 +125,73 @@ function createRuntime() {
 
             const pc = getPlayerController(world);
             const player = getPlayerCharacter(world);
+            const playerPath = isValidUObject(player) ? (safePathName(player) || safeName(player)) : "";
+            if (playerPath && lastPlayerPath && playerPath !== lastPlayerPath) {
+                scanner.clearState();
+                earlyExit.reset();
+                edgeFx.cancel(true, t0);
+                edgeFx.destroyOverlay();
+                defense.resetForWorldChange();
+                switchInvuln.resetForWorldChange();
+                logger.event("PLAYER", "Player actor rebuilt; refreshed defense & overlays");
+                defense.tick(player, cfg, slomo.isActive(), t0, world);
+            }
+            if (playerPath) lastPlayerPath = playerPath;
+
+            if (isGamePaused(world)) {
+                if (slomo.isActive()) {
+                    slomo.release(world, "paused");
+                    scanner.notifySlowMoEnded(t0);
+                }
+                edgeFx.cancel(true, t0);
+                return;
+            }
+
+            if (!cfg.EdgeGlow && edgeFx.isVisible()) {
+                edgeFx.cancel(true, t0);
+            }
 
             if (slomo.isActive()) {
-                const exitReason = earlyExit.checkReleaseTrigger(pc, player, cfg);
+                const exitReason = earlyExit.checkReleaseTrigger(
+                    pc,
+                    player,
+                    cfg,
+                    slomo.getColor(),
+                    (abName) => switchInvuln.patchActiveSwitchAbility(player, abName, cfg.SwitchCounterInvuln)
+                );
                 if (exitReason) {
                     perfEarlyExits += 1;
+                    edgeFx.resolve(world, slomo.getColor(), cfg.EdgeGlow, t0);
                     slomo.release(world, exitReason);
-                    edgeFx.hide();
                     scanner.notifySlowMoEnded(t0);
                 } else {
                     const stillActive = slomo.maintain(world, t0);
-                    if (stillActive) {
-                        const rem = slomo.getRemainingMs(t0);
-                        const intensity = rem < 180 ? Math.max(0.2, rem / 180) : 1.0;
-                        edgeFx.show(pc, slomo.getColor(), cfg.EdgeGlow, intensity);
-                    } else {
-                        edgeFx.hide();
+                    if (!stillActive) {
+                        edgeFx.cancel(false, t0);
                         scanner.notifySlowMoEnded(t0);
+                    } else {
+                        const nextTrig = scanner.scanForTrigger(world, player, cfg, t0, true);
+                        if (nextTrig) {
+                            perfSlowTriggers += 1;
+                            earlyExit.captureBaseline(pc, player, cfg.ReleasePolicy, nextTrig.color);
+                            slomo.start(world, nextTrig.rate, nextTrig.durationMs, nextTrig.color, t0);
+                            edgeFx.start(world, nextTrig.color, cfg.EdgeGlow, t0);
+                        }
                     }
                 }
             } else {
-                const trig = scanner.scanForTrigger(world, player, cfg, t0);
+                slomo.maintainGuard(world, t0);
+                const trig = scanner.scanForTrigger(world, player, cfg, t0, false);
                 if (trig) {
                     perfSlowTriggers += 1;
-                    earlyExit.captureBaseline(pc, player, cfg.ReleasePolicy);
+                    earlyExit.captureBaseline(pc, player, cfg.ReleasePolicy, trig.color);
                     slomo.start(world, trig.rate, trig.durationMs, trig.color, t0);
-                    edgeFx.show(pc, trig.color, cfg.EdgeGlow, 1.0);
-                } else {
-                    edgeFx.hide();
+                    edgeFx.start(world, trig.color, cfg.EdgeGlow, t0);
                 }
             }
 
-            defense.tick(player, cfg, slomo.isActive(), t0);
+            edgeFx.tick(t0);
+            defense.tick(player, cfg, slomo.isActive(), t0, world);
             switchInvuln.tick(player, cfg.SwitchCounterInvuln, t0);
             logger.tickFlush();
             maybeFlushPerf(t0);
@@ -181,6 +220,10 @@ function createRuntime() {
         running = true;
         configMgr.loadFromDisk(true);
         menu.tryRegister();
+        const world = getWorld();
+        if (isValidUObject(world)) {
+            slomo.clearLeftoverSlow(world);
+        }
         logger.info("Started PBZReflexQTE " + MOD_VERSION + " | " + configMgr.summaryString());
         if (typeof setTimeout === "function") {
             scheduleNext();
@@ -197,6 +240,7 @@ function createRuntime() {
         const world = getWorld();
         const player = getPlayerCharacter(world);
         if (slomo.isActive()) slomo.release(world, "stop");
+        edgeFx.cancel(true);
         edgeFx.destroyOverlay();
         defense.restoreAll(player);
         switchInvuln.restoreAll();

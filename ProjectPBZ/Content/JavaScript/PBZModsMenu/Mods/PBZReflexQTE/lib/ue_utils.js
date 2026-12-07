@@ -11,6 +11,200 @@ function getUE() {
     return require("ue");
 }
 
+function inspectKeys(obj, filterRe, limit = 24) {
+    if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return "";
+    const keys = [];
+    const seen = new Set();
+    const collect = (target) => {
+        if (!target) return;
+        try {
+            for (const name of Object.getOwnPropertyNames(target)) {
+                if (name === "__proto__" || name === "constructor") continue;
+                if (seen.has(name)) continue;
+                seen.add(name);
+                if (!filterRe || filterRe.test(name)) {
+                    keys.push(name);
+                    if (keys.length >= limit) return;
+                }
+            }
+        } catch (_) {}
+    };
+    collect(obj);
+    if (keys.length < limit) {
+        try {
+            collect(Object.getPrototypeOf(obj));
+        } catch (_) {}
+    }
+    return keys.slice(0, limit).join(",");
+}
+
+function makeKeyStruct(name) {
+    try {
+        const K = safeUEType("Key");
+        if (typeof K === "function") {
+            const k = new K();
+            k.KeyName = name;
+            return k;
+        }
+    } catch (_) {}
+    return { KeyName: name };
+}
+
+function makeGameplayTag(tagName) {
+    try {
+        const T = safeUEType("GameplayTag");
+        if (typeof T === "function") {
+            const t = new T();
+            t.TagName = tagName;
+            return t;
+        }
+    } catch (_) {}
+    return { TagName: tagName };
+}
+
+function makeLinearColor(r, g, b, a) {
+    try {
+        const LC = safeUEType("LinearColor");
+        if (typeof LC === "function") {
+            return new LC(r, g, b, a);
+        }
+    } catch (_) {}
+    return { R: r, G: g, B: b, A: a };
+}
+
+function makeMargin(left, top, right, bottom) {
+    try {
+        const M = safeUEType("Margin");
+        if (typeof M === "function") {
+            return new M(left, top, right, bottom);
+        }
+    } catch (_) {}
+    return { Left: left, Top: top, Right: right, Bottom: bottom };
+}
+
+function makeAnchors(minX, minY, maxX, maxY) {
+    try {
+        const A = safeUEType("Anchors");
+        const V2 = safeUEType("Vector2D");
+        if (typeof A === "function") {
+            const anchors = new A();
+            if (typeof V2 === "function") {
+                const minV = new V2(minX, minY);
+                minV.X = minX;
+                minV.Y = minY;
+                const maxV = new V2(maxX, maxY);
+                maxV.X = maxX;
+                maxV.Y = maxY;
+                anchors.Minimum = minV;
+                anchors.Maximum = maxV;
+            } else {
+                anchors.Minimum.X = minX;
+                anchors.Minimum.Y = minY;
+                anchors.Maximum.X = maxX;
+                anchors.Maximum.Y = maxY;
+            }
+            return anchors;
+        }
+    } catch (_) {}
+    return { Minimum: { X: minX, Y: minY }, Maximum: { X: maxX, Y: maxY } };
+}
+
+function makeVector2D(x, y) {
+    try {
+        const V2 = safeUEType("Vector2D");
+        if (typeof V2 === "function") {
+            const v = new V2(x, y);
+            v.X = x;
+            v.Y = y;
+            return v;
+        }
+    } catch (_) {}
+    return { X: x, Y: y };
+}
+
+function makeSlateBrushBox() {
+    try {
+        const SB = safeUEType("SlateBrush");
+        const DrawType = safeUEType("ESlateBrushDrawType");
+        if (typeof SB === "function") {
+            const brush = new SB();
+            if (DrawType && DrawType.Box !== undefined) {
+                brush.DrawAs = DrawType.Box;
+            } else {
+                brush.DrawAs = 3;
+            }
+            return brush;
+        }
+    } catch (_) {}
+    return { DrawAs: 3 };
+}
+
+function isGamePaused(world) {
+    if (!isValidUObject(world)) return false;
+    try {
+        const GS = safeUEType("GameplayStatics");
+        if (GS && typeof GS.IsGamePaused === "function") {
+            return !!GS.IsGamePaused(world);
+        }
+    } catch (_) {}
+    return false;
+}
+
+function readEventDuration(ev, act) {
+    const candidates = ["duration", "Duration", "Length", "ActiveDuration"];
+    try {
+        const puerts = getPuerts();
+        if (puerts && typeof puerts.getFNameString === "function") {
+            const fn = puerts.getFNameString("duration");
+            if (typeof fn === "string" && fn && !candidates.includes(fn)) {
+                candidates.push(fn);
+            }
+        }
+    } catch (_) {}
+    for (const target of [ev, act]) {
+        if (!target) continue;
+        for (const field of candidates) {
+            try {
+                const v = Number(target[field]);
+                if (Number.isFinite(v) && v >= 0 && target[field] !== undefined) {
+                    return { field, value: v, target };
+                }
+            } catch (_) {}
+        }
+    }
+    return { field: "", value: NaN, target: null };
+}
+
+function writeTArrayStructField(list, index, field, value) {
+    if (!list || !field) return false;
+    try {
+        if (typeof list.Get === "function" && typeof list.Set === "function") {
+            const entry = list.Get(index);
+            if (!entry) return false;
+            entry[field] = value;
+            list.Set(index, entry);
+            return true;
+        }
+        if (Array.isArray(list) && list[index]) {
+            list[index][field] = value;
+            return true;
+        }
+    } catch (_) {}
+    return false;
+}
+
+function extractActionEvent(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const inner = readProp(raw, ["Action", "ActionObject"]);
+    if (isValidUObject(inner)) {
+        return { ev: raw, act: inner };
+    }
+    if (isValidUObject(raw)) {
+        return { ev: raw, act: raw };
+    }
+    return null;
+}
+
 function getTestHooks() {
     return globalThis.__PBZReflexTestHooks || null;
 }
@@ -405,6 +599,18 @@ function loadClassSafe(pathStr) {
     return undefined;
 }
 
+function findObjectSafe(pathStr) {
+    if (!pathStr) return undefined;
+    try {
+        const Obj = safeUEType("Object");
+        if (Obj && typeof Obj.Find === "function") {
+            const found = Obj.Find(pathStr);
+            if (isValidUObject(found)) return found;
+        }
+    } catch (_) {}
+    return undefined;
+}
+
 function loadAssetSafe(pathStr) {
     if (!pathStr) return undefined;
     try {
@@ -436,6 +642,18 @@ module.exports = {
     safeName,
     safeClassName,
     safePathName,
+    inspectKeys,
+    makeKeyStruct,
+    makeGameplayTag,
+    makeLinearColor,
+    makeMargin,
+    makeAnchors,
+    makeVector2D,
+    makeSlateBrushBox,
+    isGamePaused,
+    readEventDuration,
+    writeTArrayStructField,
+    extractActionEvent,
     getGameInstance,
     getWorld,
     getPlayerController,
@@ -455,6 +673,7 @@ module.exports = {
     toLocalizedText,
     getAllActorsOfClass,
     getAllObjectsOfClass,
+    findObjectSafe,
     loadClassSafe,
     loadAssetSafe
 };

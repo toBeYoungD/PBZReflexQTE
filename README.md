@@ -12,13 +12,19 @@
 
 ## 更新日志
 
+### v1.0.3（实机 FLGAActionEvent 结构体、时钟追踪与 Slomo 修复）
+- 修复真机 UE5 `LGATimeline.Actions` 实为 `FLGAActionEvent` 结构体数组的问题：解包内部的 `Action` (`ULGAAction`) 对象并读写外层结构体 `StartTime`/`Duration`，彻底解决实机敌人招式扫描、防御帧扩展与全武器切武无敌修正无法命中的问题。
+- 修复实机 `LGATimeline` 无 `CurrentTime` 字段及 `NiagaraSystem` 为 `UObject` 的问题：基于世界游戏时钟追踪敌人活跃技能已播放时长，并安全解析粒子资产名/路径。
+- 适配实机 `SlomoWorldSubsystem.StopSlomo` 释放接口，并在 `ApplySlomo` 未改变全局时间膨胀时自动回退至 `GameplayStatics.SetGlobalTimeDilation`，同时构造原生 `UE.Key` / `UE.GameplayTag` 结构体。
+- 修复实机防御配置与完美闪避强化路径（`GlobalConfig_Combat_*` / `GE_PerfectDash` / `IA_Dodge`），将 `DarkLeadMs` 默认提前量调整为 `100ms`，并将设置文件名改为 `PBZReflexQTE.txt` 以解决 `EasyCsv.LoadStringFromLocalFile` 无法回读 `.ini` 导致的「尚未保存：无法写入设置文件」问题。
+
 ### v1.0.2（真机 UE5 Proxy 与 GAS 容器兼容修复）
 - 修复实机 Puerts 运行时 `UE` Proxy 在访问未注册属性时抛出 `can not find type:...` 异常中断 `step()` 循环的严重问题（全面改用 `safeUEType` / `safeStaticClass` 安全封装，并在离线单元测试引入严格 Proxy 模拟防回归）。
 - 修复真机 UE5 `UAbilitySystemComponent.ActivatableAbilities.Items` 及 `NonReplicatedInstances` / `ReplicatedInstances` 容器遍历，确保实机敌人红/蓝/黑光招式扫描、玩家切武/格挡提前退出与全武器切武无敌修正稳定触发。
 
 ### v1.0.1（开箱即用优化）
-- 修复部分系统环境下（如游戏安装在 `C:\Program Files (x86)\Steam\` 受 UAC 保护时）F9 菜单右侧出现「尚未保存：无法写入设置文件」提示的问题：现默认通过 `PBZModsMenu` 的 `store: "saved"` 机制，将配置自动保存至用户本地可写目录 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.ini`。
-- 发布包精简为单文件夹开箱即用结构，直接解压合并至游戏根目录即可生效，旧版 `~mods\PBZReflexQTE.ini` 也会自动迁移读取。
+- 修复部分系统环境下（如游戏安装在 `C:\Program Files (x86)\Steam\` 受 UAC 保护时）F9 菜单右侧出现「尚未保存：无法写入设置文件」提示的问题：现默认通过 `PBZModsMenu` 的 `store: "saved"` 机制，将配置自动保存至用户本地可写目录 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.txt`。
+- 发布包精简为单文件夹开箱即用结构，直接解压合并至游戏根目录即可生效，旧版 `~mods\PBZReflexQTE.txt` 也会自动迁移读取。
 
 ---
 
@@ -26,7 +32,7 @@
 
 1. **红 / 蓝 / 黑光原生时缓系统**
    - 调用游戏原生 `SlomoWorldSubsystem` 通道（`"PBZReflexQTE.Slow"`）进行时间膨胀，避免与引擎每帧速度复位对抗导致的掉帧与卡顿；不支持时自动回退至全局时间膨胀。
-   - **黑光独立提前量**：红/蓝光默认判定前 `150ms` 起手，**黑光独立使用 `DarkLeadMs`（默认 `30ms`）**，避免快反应切换武器反击在慢动作前摇较长的黑光 Boss 招式上提前耗尽无敌帧。
+   - **黑光独立提前量**：红/蓝光默认判定前 `150ms` 起手，**黑光独立使用 `DarkLeadMs`（默认 `100ms`）**，兼顾黑光闪避反应时间与切武反击无敌窗衔接。
    - 三色可独立配置时缓倍率（`Off`, `0.2` ~ `0.8`）与每次招式的独立触发几率（`0%` ~ `100%`）。
 2. **双通道瞬间解除时缓（QTE 流畅衔接）**
    - `Smart` 智能双通道同时监测：
@@ -55,17 +61,17 @@
 
 ### 手动安装（一键解压即用）
 1. 关闭游戏。
-2. 前往 [Releases](https://github.com/toBeYoungD/PBZReflexQTE/releases) 下载 `PBZReflexQTE-1.0.2.zip` 并解压。
+2. 前往 [Releases](https://github.com/toBeYoungD/PBZReflexQTE/releases) 下载 `PBZReflexQTE-1.0.3.zip` 并解压。
 3. 将压缩包内的 `ProjectPBZ` 文件夹整体复制到游戏根目录（例如 `C:\Program Files (x86)\Steam\steamapps\common\PBZ\`），合并后存在：
    - `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\main.js`（及 `lib\*.js`）
-4. 启动游戏，按 **F9 → Mods Menu → 瞬影反应辅助（Reflex QTE Assist）** 即可实时调节并自动保存到本地目录，无需手动复制 `.ini` 文件！
+4. 启动游戏，按 **F9 → Mods Menu → 瞬影反应辅助（Reflex QTE Assist）** 即可实时调节并自动保存到本地目录，无需手动复制配置文件！
 
 ### Vortex 安装
 1. 在 Vortex 中选择 *Phantom Blade Zero*。
-2. 将 `PBZReflexQTE-1.0.2.zip` 拖入 Mods 列表安装、启用并点击 Deploy。
+2. 将 `PBZReflexQTE-1.0.3.zip` 拖入 Mods 列表安装、启用并点击 Deploy。
 
 ### 卸载方法
-关闭游戏后删除 `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\` 即可（若曾修改并保存配置，可选删 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.ini`）。
+关闭游戏后删除 `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\` 即可（若曾修改并保存配置，可选删 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.txt`）。
 
 ---
 

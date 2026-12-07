@@ -3,8 +3,8 @@
 /**
  * Enemy combat attack scanner for PBZReflexQTE.
  * Scans nearby hostile characters' active GAS ability timelines for
- * red (type 3), blue (type 2), and black/dark (type 4) deflect judgments
- * plus warning particle windows, while filtering friendly NPCs cleanly.
+ * standard red/blue warning particles and DeflectBulletType (2=blue, 3=red, 4=dark)
+ * judgment events, while filtering allied/friendly NPCs cleanly.
  */
 
 const {
@@ -12,19 +12,33 @@ const {
     isValidUObject,
     safeName,
     safeClassName,
+    safePathName,
+    getGameTimeSeconds,
     readProp,
+    readEventDuration,
     getAbilitySystemComponent,
     arrayLikeToJs,
     getAbilitySpecs,
     getSpecAbilityInstances,
     isAbilitySpecActive,
-    getAllActorsOfClass
+    getAllActorsOfClass,
+    makeGameplayTag,
+    extractActionEvent
 } = require("./ue_utils");
 
 const MAX_SCAN_DIST_CM = 2500;
+const ENEMY_RESCAN_MS = 500;
 const LOOKBACK_WINDOW_SEC = 1.0;
 const GLOW_END_TOLERANCE_SEC = 0.06;
+const STD_COVER_AFTER_SEC = 0.15;
+const JUDGE_LOOKAHEAD_SEC = 1.5;
+const JUDGE_TAIL_GAME_MS = 30;
+const NO_JUDGE_TAIL_REAL_MS = 120;
+const TRIGGER_EARLY_TOL_SEC = 0.004;
+const TRIGGER_LATE_TOL_SEC = 0.15;
+const EVENT_DEDUP_MS = 800;
 const RETRIGGER_COOLDOWN_MS = 300;
+const HOSTILE_CACHE_TTL_MS = 30000;
 const MAX_SLOW_DURATION_MS = 4000;
 
 const BULLET_COLOR_MAP = {
@@ -33,10 +47,75 @@ const BULLET_COLOR_MAP = {
     4: "dark"
 };
 
-const ALLY_CLASS_HINT_RE = /(?:Ally|Partner|Companion|FriendlyNPC|FriendlyBot|TeamMate)/i;
+const ALLY_CLASS_RE = /^BP_NPC_|NpcHelper|Ally|Partner|Companion|Friendly|FriendlyNPC|FriendlyBot|TeamMate/i;
 const HOSTILE_OVERRIDE_RE = /(?:Enemy|Boss|Monster|PengMeng|MuXiaoKui|WanJun)/i;
+const ALLY_ACTOR_TAG_RE = /Ally|Friendly|Companion|Partner/i;
+const STD_ALERT_ACTION_RE = /WeaponParticle_BlueRedEye/i;
+const STD_ALERT_EFFECT_RE = /NS_AttackAlert_(Red|Blue)(?:_\d+|\b)/i;
+
+const TEAM_ID_FIELDS = ["TeamId", "TeamID", "CampType", "Camp", "FactionType", "Faction", "GroupId", "GroupID", "GenericTeamId"];
+
+function readControllerSafe(actor) {
+    try {
+        if (typeof actor.GetController === "function") {
+            const ctrl = actor.GetController();
+            if (isValidUObject(ctrl)) return ctrl;
+        }
+    } catch (_) {}
+    return null;
+}
+
+function readTeamId(actor) {
+    if (!isValidUObject(actor)) return undefined;
+    try {
+        if (typeof actor.GetGenericTeamId === "function") {
+            const g = actor.GetGenericTeamId();
+            if (g && g.TeamID !== undefined) return Number(g.TeamID);
+        }
+    } catch (_) {}
+    const direct = readProp(actor, TEAM_ID_FIELDS);
+    if (typeof direct === "number" || typeof direct === "string") return direct;
+
+    const ctrl = readControllerSafe(actor);
+    if (ctrl) {
+        try {
+            if (typeof ctrl.GetGenericTeamId === "function") {
+                const g = ctrl.GetGenericTeamId();
+                if (g && g.TeamID !== undefined) return Number(g.TeamID);
+            }
+        } catch (_) {}
+        const ctrlTeam = readProp(ctrl, TEAM_ID_FIELDS);
+        if (typeof ctrlTeam === "number" || typeof ctrlTeam === "string") return ctrlTeam;
+    }
+    return undefined;
+}
+
+function tryAttitude(a, b) {
+    if (!isValidUObject(a) || !isValidUObject(b)) return undefined;
+    try {
+        if (typeof a.GetTeamAttitudeTowards === "function") {
+            const att = Number(a.GetTeamAttitudeTowards(b));
+            if (Number.isFinite(att)) return att;
+        }
+    } catch (_) {}
+    const ctrl = readControllerSafe(a);
+    if (ctrl) {
+        try {
+            if (typeof ctrl.GetTeamAttitudeTowards === "function") {
+                const att = Number(ctrl.GetTeamAttitudeTowards(b));
+                if (Number.isFinite(att)) return att;
+            }
+        } catch (_) {}
+    }
+    return undefined;
+}
 
 function hasAllyTag(actor) {
+    try {
+        for (const tag of arrayLikeToJs(readProp(actor, ["Tags"]))) {
+            if (ALLY_ACTOR_TAG_RE.test(String(tag))) return true;
+        }
+    } catch (_) {}
     try {
         if (typeof actor.HasMatchingGameplayTag === "function") {
             const checks = [
@@ -46,43 +125,67 @@ function hasAllyTag(actor) {
                 "Faction.Player"
             ];
             for (const tagName of checks) {
-                if (actor.HasMatchingGameplayTag({ TagName: tagName })) return true;
+                if (actor.HasMatchingGameplayTag(makeGameplayTag(tagName))) return true;
             }
         }
     } catch (_) {}
     return false;
 }
 
-function isFriendlyNpc(actor, player) {
-    if (!isValidUObject(actor) || actor === player) return true;
-    const isPlayerCtrl = readProp(actor, ["bIsPlayerControlled", "IsPlayerControlled"]);
-    if (isPlayerCtrl === true) return true;
+function evaluateHostility(actor, player) {
+    if (!isValidUObject(actor) || actor === player) return { hostile: false, why: "self" };
+    if (readProp(actor, ["bIsPlayerControlled", "IsPlayerControlled"]) === true) return { hostile: false, why: "player-ctrl" };
     try {
-        if (typeof actor.IsPlayerControlled === "function" && actor.IsPlayerControlled()) return true;
+        if (typeof actor.IsPlayerControlled === "function" && actor.IsPlayerControlled()) {
+            return { hostile: false, why: "IsPlayerControlled" };
+        }
     } catch (_) {}
 
-    const explicitFriendly = readProp(actor, ["bIsFriendly", "IsFriendly", "bAlly"]);
-    if (explicitFriendly === true) return true;
+    const att = tryAttitude(actor, player);
+    if (att === 0 || att === 1) return { hostile: false, why: "attitude=" + att };
+    if (att === 2) return { hostile: true, why: "attitude=2" };
 
-    const actorTeam = readProp(actor, ["TeamId", "Camp", "Faction", "GenericTeamId"]);
-    const playerTeam = readProp(player, ["TeamId", "Camp", "Faction", "GenericTeamId"]);
-    if (actorTeam !== undefined && playerTeam !== undefined && actorTeam === playerTeam) {
-        return true;
+    const pAtt = tryAttitude(player, actor);
+    if (pAtt === 0 || pAtt === 1) return { hostile: false, why: "p_attitude=" + pAtt };
+    if (pAtt === 2) return { hostile: true, why: "p_attitude=2" };
+
+    try {
+        if (typeof actor.IsFriendly === "function" && actor.IsFriendly(player)) {
+            return { hostile: false, why: "IsFriendly" };
+        }
+        if (typeof actor.IsHostile === "function") {
+            const h = actor.IsHostile(player);
+            if (h === false) return { hostile: false, why: "IsHostile=false" };
+            if (h === true) return { hostile: true, why: "IsHostile=true" };
+        }
+    } catch (_) {}
+
+    if (readProp(actor, ["bIsFriendly", "IsFriendly", "bIsAlly", "bAlly"]) === true) {
+        return { hostile: false, why: "flag-friendly" };
     }
 
-    if (hasAllyTag(actor)) return true;
+    const actorTeam = readTeamId(actor);
+    const playerTeam = readTeamId(player);
+    if (actorTeam !== undefined && playerTeam !== undefined && actorTeam === playerTeam) {
+        return { hostile: false, why: "same-team=" + actorTeam };
+    }
+
+    if (hasAllyTag(actor)) return { hostile: false, why: "ally-tag" };
 
     const clsName = safeClassName(actor);
-    if (HOSTILE_OVERRIDE_RE.test(clsName)) return false;
-    if (ALLY_CLASS_HINT_RE.test(clsName)) return true;
+    if (HOSTILE_OVERRIDE_RE.test(clsName)) return { hostile: true, why: "hostile-class" };
+    if (ALLY_CLASS_RE.test(clsName)) return { hostile: false, why: "ally-class" };
 
-    return false;
+    return { hostile: true, why: "default" };
+}
+
+function isFriendlyNpc(actor, player) {
+    return !evaluateHostility(actor, player).hostile;
 }
 
 function isActorDead(actor) {
     try {
-        const deadFlag = readProp(actor, ["bIsDead", "IsDead", "bDead"]);
-        if (deadFlag === true) return true;
+        if (readProp(actor, ["bIsDead", "IsDead", "bDead"]) === true) return true;
         if (typeof actor.IsDead === "function" && actor.IsDead()) return true;
     } catch (_) {}
     return false;
@@ -106,159 +209,282 @@ function actorDistance(a, b) {
     return Infinity;
 }
 
-function readActionTiming(action) {
-    const start = readProp(action, ["StartTime", "BeginTime", "TriggerTime", "Time"]);
-    const dur = readProp(action, ["Duration", "Length", "ActiveDuration"]);
+function readActionTiming(ev, act) {
+    const startRaw = readProp(ev, ["StartTime", "BeginTime", "TriggerTime", "Time"]);
+    const fallbackStart = startRaw !== undefined ? startRaw : readProp(act, ["StartTime", "BeginTime", "TriggerTime", "Time"]);
+    const { value: dur } = readEventDuration(ev, act);
     return {
-        start: Number.isFinite(start) ? start : 0,
+        start: Number.isFinite(Number(fallbackStart)) ? Number(fallbackStart) : 0,
         duration: Number.isFinite(dur) ? Math.max(0, dur) : 0
     };
 }
 
-function extractTimelineActions(abilityObj) {
+function resolveActivePlayback(abilityObj, trackedElapsedSec) {
+    if (abilityObj && typeof abilityObj.GetPlayTimelineTask === "function") {
+        try {
+            const task = abilityObj.GetPlayTimelineTask();
+            const taskTl = task ? readProp(task, ["Timeline"]) : undefined;
+            if (isValidUObject(task) && isValidUObject(taskTl)) {
+                const curRaw = readProp(task, ["CurrentTime"]);
+                const curTime = curRaw !== undefined ? Number(curRaw) : NaN;
+                const taskId = safePathName(task) || safeName(task);
+                const abId = safePathName(abilityObj) || safeName(abilityObj);
+                const tlId = safePathName(taskTl) || safeName(taskTl);
+                const playKey = (taskId ? taskId + "|" : "") + abId + "|" + tlId;
+                return {
+                    task,
+                    timelines: [taskTl],
+                    elapsed: Number.isFinite(curTime) ? curTime : (Number.isFinite(trackedElapsedSec) ? trackedElapsedSec : 0),
+                    playKey
+                };
+            }
+        } catch (_) {}
+    }
+
     const timelines = [];
     const directTl = readProp(abilityObj, ["Timeline", "LGATimeline", "ActionTimeline", "ActiveTimeline"]);
     if (directTl) timelines.push(directTl);
 
-    const tlList = readProp(abilityObj, ["Timelines", "TimelineList"]);
-    for (const tl of arrayLikeToJs(tlList)) {
+    for (const tl of arrayLikeToJs(readProp(abilityObj, ["Timelines", "TimelineList"]))) {
         if (tl) timelines.push(tl);
     }
 
-    const actions = [];
-    for (const tl of timelines) {
-        const directActions = readProp(tl, ["Actions", "ActionList", "TimelineActions", "ActionEvents", "Events"]);
-        for (const act of arrayLikeToJs(directActions)) {
-            if (act) actions.push({ tl, act });
-        }
-        const tracks = readProp(tl, ["Tracks", "ActionTracks", "Sections"]);
-        for (const tr of arrayLikeToJs(tracks)) {
-            if (!tr) continue;
-            const nested = readProp(tr, ["Actions", "Items", "Events", "ActionEvents"]);
-            for (const act of arrayLikeToJs(nested)) {
-                if (act) actions.push({ tl, act });
+    const tl0 = timelines[0];
+    const t = readProp(tl0, ["CurrentTime", "ElapsedTime", "PlayTime"]);
+    const alt = readProp(abilityObj, ["CurrentTimelineTime", "ElapsedTime", "ActiveTime"]);
+    let elapsed = 0;
+    if (Number.isFinite(t) && t > 0) elapsed = t;
+    else if (Number.isFinite(alt) && alt > 0) elapsed = alt;
+    else {
+        try {
+            if (typeof abilityObj.GetCurrentTime === "function") {
+                const v = abilityObj.GetCurrentTime();
+                if (Number.isFinite(v) && v > 0) elapsed = v;
             }
+        } catch (_) {}
+        if (!elapsed && Number.isFinite(trackedElapsedSec)) elapsed = trackedElapsedSec;
+    }
+
+    return {
+        task: null,
+        timelines,
+        elapsed,
+        playKey: ""
+    };
+}
+
+function extractGroupedActions(timelines) {
+    const groups = [];
+    for (let tlIdx = 0; tlIdx < timelines.length; tlIdx++) {
+        const tl = timelines[tlIdx];
+        const mainItems = [];
+        for (const raw of arrayLikeToJs(readProp(tl, ["Actions", "ActionList", "TimelineActions", "ActionEvents", "Events"]))) {
+            const unwrapped = extractActionEvent(raw);
+            if (unwrapped) mainItems.push(unwrapped);
+        }
+        if (mainItems.length) groups.push({ groupName: "main" + tlIdx, items: mainItems });
+
+        const layers = arrayLikeToJs(readProp(tl, ["RoleLayers"]));
+        for (let lIdx = 0; lIdx < layers.length; lIdx++) {
+            const layer = layers[lIdx];
+            if (!layer) continue;
+            const layerItems = [];
+            for (const raw of arrayLikeToJs(readProp(layer, ["Actions", "ActionList", "TimelineActions"]))) {
+                const unwrapped = extractActionEvent(raw);
+                if (unwrapped) layerItems.push(unwrapped);
+            }
+            if (layerItems.length) groups.push({ groupName: "layer" + tlIdx + "_" + lIdx, items: layerItems });
+        }
+
+        const tracks = arrayLikeToJs(readProp(tl, ["Tracks", "ActionTracks", "Sections"]));
+        for (let tIdx = 0; tIdx < tracks.length; tIdx++) {
+            const tr = tracks[tIdx];
+            if (!tr) continue;
+            const trackItems = [];
+            for (const raw of arrayLikeToJs(readProp(tr, ["Actions", "Items", "Events", "ActionEvents"]))) {
+                const unwrapped = extractActionEvent(raw);
+                if (unwrapped) trackItems.push(unwrapped);
+            }
+            if (trackItems.length) groups.push({ groupName: "track" + tlIdx + "_" + tIdx, items: trackItems });
         }
     }
-    return actions;
+    return groups;
 }
 
-function resolveAbilityElapsedTime(abilityObj, timeline) {
-    const t = readProp(timeline, ["CurrentTime", "ElapsedTime", "PlayTime"]);
-    if (Number.isFinite(t)) return t;
-    const alt = readProp(abilityObj, ["CurrentTimelineTime", "ElapsedTime", "ActiveTime"]);
-    if (Number.isFinite(alt)) return alt;
-    try {
-        if (typeof abilityObj.GetCurrentTime === "function") {
-            const v = abilityObj.GetCurrentTime();
-            if (Number.isFinite(v)) return v;
-        }
-    } catch (_) {}
-    return 0;
+function readStandardParticleColor(act) {
+    const path = safePathName(act);
+    const cls = safeClassName(act);
+    const nm = safeName(act);
+    if (!STD_ALERT_ACTION_RE.test(path + " " + cls + " " + nm)) return "";
+    const fxVal = readProp(act, ["NiagaraEffect", "NiagaraSystem", "ParticleSystem", "Effect"]);
+    const fx = typeof fxVal === "string"
+        ? fxVal
+        : (fxVal ? (safePathName(fxVal) + " " + safeName(fxVal)) : "");
+    const m = STD_ALERT_EFFECT_RE.exec(fx);
+    return m ? m[1].toLowerCase() : "";
 }
 
-function classifyParticleColor(action) {
-    const cls = safeClassName(action);
-    const nm = safeName(action);
-    const fx = String(readProp(action, ["NiagaraSystem", "ParticleSystem", "Effect", "AssetName", "System"]) || "");
+function classifyGenericParticle(act) {
+    const std = readStandardParticleColor(act);
+    if (std) return { stdColor: std, particleColor: std };
+
+    const cls = safeClassName(act);
+    const nm = safeName(act);
+    const fxVal = readProp(act, ["NiagaraEffect", "NiagaraSystem", "ParticleSystem", "Effect", "AssetName", "System", "Particle"]);
+    const fx = typeof fxVal === "string"
+        ? fxVal
+        : (fxVal ? (safeName(fxVal) + " " + safePathName(fxVal)) : "");
     const combined = cls + " " + nm + " " + fx;
 
-    if (/PowerAttack|ZiGuang|DarkAlert|BlackAlert/i.test(combined)) return "dark";
-    const m = /NS_AttackAlert_(Red|Blue)/i.exec(combined);
-    if (m) return m[1].toLowerCase();
-    if (/BlueRedEye|Particle/i.test(cls)) {
-        if (/Red/i.test(combined) && !/Blue/i.test(combined)) return "red";
-        if (/Blue/i.test(combined) && !/Red/i.test(combined)) return "blue";
-        return "any";
+    if (/PowerAttack|ZiGuang|DarkAlert|BlackAlert/i.test(combined)) {
+        return { stdColor: "", particleColor: "dark" };
     }
-    return "";
+    if (/Particle/i.test(cls)) {
+        if (/Red/i.test(combined) && !/Blue/i.test(combined)) return { stdColor: "", particleColor: "red" };
+        if (/Blue/i.test(combined) && !/Red/i.test(combined)) return { stdColor: "", particleColor: "blue" };
+        return { stdColor: "", particleColor: "any" };
+    }
+    return { stdColor: "", particleColor: "" };
 }
 
-function matchWarningGlow(entries, judgeStart, targetColor) {
-    let bestSameColor = null;
-    let latestAnyGlow = null;
-
-    for (const entry of entries) {
-        if (!entry.particleColor) continue;
-        if (entry.start > judgeStart + 0.001) continue;
-        if (judgeStart - entry.start > LOOKBACK_WINDOW_SEC) continue;
-        const end = entry.start + entry.duration;
-        if (entry.duration > 0 && end + GLOW_END_TOLERANCE_SEC < judgeStart) continue;
-
-        if (entry.particleColor === targetColor) {
-            if (!bestSameColor || entry.start > bestSameColor.start) bestSameColor = entry;
-        } else if (entry.particleColor === "any") {
-            if (!latestAnyGlow || entry.start > latestAnyGlow.start) latestAnyGlow = entry;
-        }
-    }
-
-    const chosen = bestSameColor || latestAnyGlow;
-    return chosen ? chosen.start : null;
-}
-
-function inspectAbilityCandidate(abilityObj, abilityKey) {
-    const entries = extractTimelineActions(abilityObj);
-    if (!entries.length) return null;
-
-    const annotated = [];
-    let activeTimeline = null;
-
-    for (let i = 0; i < entries.length; i++) {
-        const { tl, act } = entries[i];
-        if (!activeTimeline) activeTimeline = tl;
-        if (!isValidUObject(act)) continue;
-        const cls = safeClassName(act);
-        const timing = readActionTiming(act);
-        const bulletRaw = readProp(act, ["DeflectBulletType", "Deflect Bullet Type"]);
-        const isJudgment = /DurationBulletWithDeflect|DelayDeflectProjectileBullet/i.test(cls) || bulletRaw !== undefined;
-        const bulletColor = isJudgment ? (BULLET_COLOR_MAP[Number(bulletRaw)] || "") : "";
-        const particleColor = classifyParticleColor(act);
-
-        annotated.push({
-            idx: i,
-            act,
-            cls,
-            start: timing.start,
-            duration: timing.duration,
-            bulletColor,
-            particleColor
-        });
-    }
-
-    const elapsed = resolveAbilityElapsedTime(abilityObj, activeTimeline);
+function findMatchingGlow(annotated, judgeStart, targetColor) {
     let best = null;
-
     for (const item of annotated) {
-        if (!item.bulletColor) continue;
-        if (item.start + 0.04 < elapsed) continue;
-        const glowAt = matchWarningGlow(annotated, item.start, item.bulletColor);
-        const candidate = {
-            color: item.bulletColor,
-            judgeAt: item.start,
-            glowAt,
-            elapsed,
-            attackId: abilityKey + "#J" + item.idx,
-            source: "bullet"
-        };
-        if (!best || candidate.judgeAt < best.judgeAt) best = candidate;
-    }
+        if (!item.particleColor) continue;
+        if (item.start > judgeStart + 0.001) continue;
+        if (judgeStart - item.start > LOOKBACK_WINDOW_SEC) continue;
+        const end = item.start + item.duration;
+        if (end < judgeStart - GLOW_END_TOLERANCE_SEC) continue;
+        if (item.stdColor && item.stdColor !== targetColor) continue;
+        if (item.particleColor !== targetColor && item.particleColor !== "any" && item.particleColor !== "dark") continue;
 
-    if (!best) {
-        for (const item of annotated) {
-            if (item.particleColor !== "red" && item.particleColor !== "blue" && item.particleColor !== "dark") continue;
-            if (item.start + 0.05 < elapsed) continue;
-            const candidate = {
-                color: item.particleColor,
-                judgeAt: item.start,
-                glowAt: item.start,
+        const isStd = !!item.stdColor;
+        const bestIsStd = !!(best && best.stdColor);
+        if (!best || (isStd && !bestIsStd) || (isStd === bestIsStd && item.start > best.start)) {
+            best = item;
+        }
+    }
+    return best;
+}
+
+function isCoveredByStandardAlert(annotated, judgeIdx, judgeStart, color) {
+    for (let i = 0; i < annotated.length; i++) {
+        if (i === judgeIdx) continue;
+        const item = annotated[i];
+        if (item.stdColor !== color) continue;
+        if (item.start >= judgeStart - LOOKBACK_WINDOW_SEC && item.start <= judgeStart + STD_COVER_AFTER_SEC) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function findJudgeAfterStandardGlow(annotated, glowStart, color) {
+    let best = null;
+    for (const item of annotated) {
+        if (item.bulletColor !== color) continue;
+        if (item.start < glowStart - 0.02 || item.start > glowStart + JUDGE_LOOKAHEAD_SEC) continue;
+        if (!best || item.start < best.start) best = item;
+    }
+    return best;
+}
+
+function buildGroupSpecs(annotated) {
+    const specs = [];
+    for (let i = 0; i < annotated.length; i++) {
+        const item = annotated[i];
+        if (item.stdColor) {
+            const judge = findJudgeAfterStandardGlow(annotated, item.start, item.stdColor);
+            specs.push({
+                idx: i,
+                eventKeySuffix: "|S" + i,
+                color: item.stdColor,
+                glowStart: item.start,
+                glowDuration: item.duration,
+                judgeStart: judge ? judge.start : NaN,
+                source: "standard-particle"
+            });
+            continue;
+        }
+
+        if (item.bulletColor) {
+            const glow = findMatchingGlow(annotated, item.start, item.bulletColor);
+            if ((glow && glow.stdColor) || isCoveredByStandardAlert(annotated, i, item.start, item.bulletColor)) {
+                continue;
+            }
+            specs.push({
+                idx: i,
+                eventKeySuffix: "|J" + i,
+                color: item.bulletColor,
+                glowStart: glow ? glow.start : null,
+                glowDuration: glow ? glow.duration : 0,
+                judgeStart: item.start,
+                source: "bullet"
+            });
+        }
+    }
+    return specs;
+}
+
+function inspectAbilityCandidate(abilityObj, abilityKey, trackedElapsedSec) {
+    const playback = resolveActivePlayback(abilityObj, trackedElapsedSec);
+    if (!playback.timelines.length) return null;
+
+    const groups = extractGroupedActions(playback.timelines);
+    if (!groups.length) return null;
+
+    const elapsed = playback.elapsed;
+    const effectiveKey = playback.playKey || abilityKey;
+    const candidates = [];
+
+    for (const group of groups) {
+        const annotated = [];
+        for (let i = 0; i < group.items.length; i++) {
+            const { ev, act } = group.items[i];
+            const cls = safeClassName(act);
+            const timing = readActionTiming(ev, act);
+            const bulletRaw = readProp(act, ["DeflectBulletType", "Deflect Bullet Type"]);
+            const isJudgment = /DurationBulletWithDeflect|DelayDeflectProjectileBullet/i.test(cls) || bulletRaw !== undefined;
+            const bulletColor = isJudgment ? (BULLET_COLOR_MAP[Number(bulletRaw)] || "") : "";
+            const { stdColor, particleColor } = classifyGenericParticle(act);
+
+            annotated.push({
+                idx: i,
+                cls,
+                start: timing.start,
+                duration: timing.duration,
+                bulletColor,
+                stdColor,
+                particleColor
+            });
+        }
+
+        const specs = buildGroupSpecs(annotated);
+        for (const spec of specs) {
+            candidates.push({
+                color: spec.color,
+                glowAt: spec.glowStart,
+                glowDurSec: spec.glowDuration,
+                judgeAt: spec.judgeStart,
                 elapsed,
-                attackId: abilityKey + "#P" + item.idx,
-                source: "particle"
-            };
-            if (!best || candidate.judgeAt < best.judgeAt) best = candidate;
+                attackId: effectiveKey + "|" + group.groupName + spec.eventKeySuffix,
+                source: spec.source
+            });
         }
     }
 
+    if (!candidates.length) return null;
+
+    // Return earliest relevant upcoming candidate for inspect helpers
+    let best = null;
+    for (const c of candidates) {
+        const anchor = Number.isFinite(c.judgeAt) ? c.judgeAt : c.glowAt;
+        if (anchor + 0.15 < elapsed) continue;
+        if (!best || anchor < (Number.isFinite(best.judgeAt) ? best.judgeAt : best.glowAt)) {
+            best = c;
+        }
+    }
+    if (best) best._allCandidates = candidates;
     return best;
 }
 
@@ -270,27 +496,34 @@ function getRateAndProb(cfg, color) {
 }
 
 function createEnemyScanner(logger) {
-    const rolledAttacks = new Map();
-    const enemyCooldownUntil = new Map();
+    const eventSeen = new Map();
+    const enemyColorCooldown = new Map();
+    const hostileCache = new Map();
+    const abilityStartTimes = new Map();
+    let cachedEnemies = [];
+    let lastEnemyScanMs = 0;
     let globalCooldownUntil = 0;
     let loggedScanProbe = false;
 
     function pruneCaches(nowMs) {
-        if (rolledAttacks.size > 256) {
-            for (const [k, ts] of rolledAttacks.entries()) {
-                if (nowMs - ts > 15000) rolledAttacks.delete(k);
-            }
+        for (const [k, ts] of eventSeen.entries()) {
+            if (nowMs - ts > 5000) eventSeen.delete(k);
         }
-        if (enemyCooldownUntil.size > 128) {
-            for (const [k, until] of enemyCooldownUntil.entries()) {
-                if (nowMs > until + 5000) enemyCooldownUntil.delete(k);
-            }
+        for (const [k, until] of enemyColorCooldown.entries()) {
+            if (nowMs > until + 5000) enemyColorCooldown.delete(k);
+        }
+        for (const [k, rec] of hostileCache.entries()) {
+            if (nowMs - rec.at > HOSTILE_CACHE_TTL_MS) hostileCache.delete(k);
         }
     }
 
     function clearState() {
-        rolledAttacks.clear();
-        enemyCooldownUntil.clear();
+        eventSeen.clear();
+        enemyColorCooldown.clear();
+        hostileCache.clear();
+        abilityStartTimes.clear();
+        cachedEnemies = [];
+        lastEnemyScanMs = 0;
         globalCooldownUntil = 0;
         loggedScanProbe = false;
     }
@@ -299,32 +532,59 @@ function createEnemyScanner(logger) {
         globalCooldownUntil = nowMs + RETRIGGER_COOLDOWN_MS;
     }
 
-    function scanForTrigger(world, player, cfg, nowMs) {
+    function checkHostileCached(actor, player, cfg, nowMs) {
+        if (!isValidUObject(actor) || actor === player) return false;
+        if (!cfg.FilterAllies) return true;
+        const key = safePathName(actor) || safeClassName(actor) || safeName(actor);
+        const cached = hostileCache.get(key);
+        if (cached !== undefined && (nowMs - cached.at) <= HOSTILE_CACHE_TTL_MS) {
+            return cached.hostile;
+        }
+        const res = evaluateHostility(actor, player);
+        hostileCache.set(key, { hostile: res.hostile, at: nowMs });
+        if (!res.hostile && logger) {
+            logger.event("ALLY", "Ignored friendly actor=" + safeClassName(actor) + " reason=" + res.why);
+        }
+        return res.hostile;
+    }
+
+    function resolveEnemyActors(world, nowMs) {
+        if (lastEnemyScanMs > 0 && (nowMs - lastEnemyScanMs) < ENEMY_RESCAN_MS) {
+            return cachedEnemies;
+        }
+        lastEnemyScanMs = nowMs;
+        const npcClass = safeStaticClass("PBZCharacter_NPC") || safeStaticClass("PBZCharacter") || safeStaticClass("Character");
+        if (!npcClass) {
+            cachedEnemies = [];
+            return cachedEnemies;
+        }
+        cachedEnemies = getAllActorsOfClass(world, npcClass);
+        return cachedEnemies;
+    }
+
+    function scanForTrigger(world, player, cfg, nowMs, allowDuringActive) {
         if (!isValidUObject(world) || !isValidUObject(player)) return null;
-        if (nowMs < globalCooldownUntil) return null;
+        if (!allowDuringActive && nowMs < globalCooldownUntil) return null;
 
         pruneCaches(nowMs);
-        const charClass = safeStaticClass("PBZCharacter") || safeStaticClass("Character");
-        if (!charClass) return null;
+        const gameTime = getGameTimeSeconds(world) || (nowMs / 1000);
+        const seenActiveKeys = new Set();
+        const actors = resolveEnemyActors(world, nowMs);
 
-        const actors = getAllActorsOfClass(world, charClass);
         for (const actor of actors) {
             if (!isValidUObject(actor) || actor === player) continue;
             if (isActorDead(actor)) continue;
-            if (cfg.FilterAllies && isFriendlyNpc(actor, player)) continue;
+            if (!checkHostileCached(actor, player, cfg, nowMs)) continue;
             if (actorDistance(player, actor) > MAX_SCAN_DIST_CM) continue;
 
-            const actorKey = safeName(actor) || safeClassName(actor);
-            const enemyNextAt = enemyCooldownUntil.get(actorKey) || 0;
-            if (nowMs < enemyNextAt) continue;
-
+            const actorKey = safePathName(actor) || safeName(actor) || safeClassName(actor);
             const asc = getAbilitySystemComponent(actor);
             if (!asc) continue;
 
             const specs = getAbilitySpecs(asc);
             if (!loggedScanProbe && logger) {
                 loggedScanProbe = true;
-                logger.event("PROBE", "Enemy sample=" + actorKey + " cls=" + safeClassName(actor) + " specs=" + specs.length);
+                logger.event("PROBE", "Enemy sample=" + (safeName(actor) || actorKey) + " cls=" + safeClassName(actor) + " specs=" + specs.length);
             }
 
             for (let sIdx = 0; sIdx < specs.length; sIdx++) {
@@ -335,54 +595,80 @@ function createEnemyScanner(logger) {
                 for (let iIdx = 0; iIdx < instances.length; iIdx++) {
                     const abilityObj = instances[iIdx];
                     const abKey = actorKey + ":" + (safeClassName(abilityObj) || safeName(abilityObj)) + ":" + sIdx + ":" + iIdx;
-                    const cand = inspectAbilityCandidate(abilityObj, abKey);
-                    if (!cand) continue;
-
-                    const { rateStr, prob, leadMs } = getRateAndProb(cfg, cand.color);
-                    if (!rateStr || rateStr === "Off") continue;
-                    const rate = Number(rateStr);
-                    if (!Number.isFinite(rate) || rate <= 0 || rate >= 1) continue;
-
-                    const leadSec = (Number(leadMs) || 0) / 1000;
-                    const rawTrigger = cand.judgeAt - leadSec;
-                    const triggerAt = cand.glowAt !== null ? Math.max(cand.glowAt, rawTrigger) : rawTrigger;
-                    if (cand.elapsed + 0.005 < triggerAt) continue;
-
-                    if (rolledAttacks.has(cand.attackId)) continue;
-                    rolledAttacks.set(cand.attackId, nowMs);
-
-                    if (prob <= 0 || (prob < 100 && Math.random() * 100 >= prob)) {
-                        if (logger) logger.event("SCAN", "Skipped by probability (" + prob + "%) " + cand.color);
-                        continue;
+                    seenActiveKeys.add(abKey);
+                    if (!abilityStartTimes.has(abKey)) {
+                        abilityStartTimes.set(abKey, gameTime);
                     }
+                    const trackedElapsed = Math.max(0, gameTime - abilityStartTimes.get(abKey));
+                    const best = inspectAbilityCandidate(abilityObj, abKey, trackedElapsed);
+                    if (!best) continue;
 
-                    const remainToJudge = Math.max(0, cand.judgeAt - cand.elapsed);
-                    const durationMs = Math.min(
-                        MAX_SLOW_DURATION_MS,
-                        Math.max(cfg.MinSlowMs, Math.round((remainToJudge + 0.2) * 1000 / rate))
-                    );
+                    const candList = best._allCandidates || [best];
+                    for (const cand of candList) {
+                        const { rateStr, prob, leadMs } = getRateAndProb(cfg, cand.color);
+                        if (!rateStr || rateStr === "Off") continue;
+                        const rate = Number(rateStr);
+                        if (!Number.isFinite(rate) || rate <= 0 || rate >= 1) continue;
 
-                    enemyCooldownUntil.set(actorKey, nowMs + RETRIGGER_COOLDOWN_MS);
-                    if (logger) {
-                        logger.event(
-                            "SCAN",
-                            "Trigger color=" + cand.color
-                            + " src=" + cand.source
-                            + " rate=" + rate
-                            + " remain=" + Math.round(remainToJudge * 1000) + "ms"
-                            + " lead=" + leadMs + "ms"
-                            + " slowMs=" + durationMs
+                        const leadSec = (Number(leadMs) || 0) / 1000;
+                        const triggerAt = Number.isFinite(cand.judgeAt)
+                            ? (cand.glowAt !== null ? Math.max(cand.glowAt, cand.judgeAt - leadSec) : (cand.judgeAt - leadSec))
+                            : cand.glowAt;
+                        const delta = cand.elapsed - triggerAt;
+                        if (delta < -TRIGGER_EARLY_TOL_SEC || delta > TRIGGER_LATE_TOL_SEC + 1e-4) continue;
+
+                        const lastEventAt = eventSeen.get(cand.attackId) || 0;
+                        if ((nowMs - lastEventAt) < EVENT_DEDUP_MS) continue;
+                        eventSeen.set(cand.attackId, nowMs);
+
+                        if (prob <= 0 || (prob < 100 && Math.random() * 100 >= prob)) {
+                            if (logger) logger.event("SCAN", "Skipped by probability (" + prob + "%) " + cand.color);
+                            continue;
+                        }
+
+                        const colorKey = actorKey + "|" + cand.color;
+                        const colorReadyAt = enemyColorCooldown.get(colorKey) || 0;
+                        if (nowMs < colorReadyAt) continue;
+                        enemyColorCooldown.set(colorKey, nowMs + RETRIGGER_COOLDOWN_MS);
+
+                        const remainGameMs = Number.isFinite(cand.judgeAt)
+                            ? Math.max(0, (cand.judgeAt - cand.elapsed) * 1000)
+                            : 0;
+                        const computedSlowMs = remainGameMs > 0
+                            ? Math.round((remainGameMs + JUDGE_TAIL_GAME_MS) / rate)
+                            : Math.round((cand.glowDurSec * 1000) / rate + NO_JUDGE_TAIL_REAL_MS);
+                        const durationMs = Math.min(
+                            MAX_SLOW_DURATION_MS,
+                            Math.max(cfg.MinSlowMs, computedSlowMs)
                         );
-                    }
 
-                    return {
-                        color: cand.color,
-                        rate,
-                        durationMs,
-                        enemy: actorKey,
-                        remainToJudgeSec: remainToJudge
-                    };
+                        if (logger) {
+                            logger.event(
+                                "SCAN",
+                                "Trigger color=" + cand.color
+                                + " src=" + cand.source
+                                + " rate=" + rate
+                                + " remain=" + Math.round(remainGameMs) + "ms"
+                                + " lead=" + leadMs + "ms"
+                                + " slowMs=" + durationMs
+                            );
+                        }
+
+                        return {
+                            color: cand.color,
+                            rate,
+                            durationMs,
+                            enemy: safeName(actor) || actorKey,
+                            remainToJudgeSec: remainGameMs / 1000
+                        };
+                    }
                 }
+            }
+        }
+
+        for (const k of abilityStartTimes.keys()) {
+            if (!seenActiveKeys.has(k)) {
+                abilityStartTimes.delete(k);
             }
         }
         return null;
@@ -399,7 +685,10 @@ function createEnemyScanner(logger) {
 
 module.exports = {
     MAX_SCAN_DIST_CM,
+    ENEMY_RESCAN_MS,
     RETRIGGER_COOLDOWN_MS,
+    TRIGGER_LATE_TOL_SEC,
+    JUDGE_TAIL_GAME_MS,
     createEnemyScanner,
     isFriendlyNpc,
     inspectAbilityCandidate

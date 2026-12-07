@@ -1,10 +1,11 @@
 "use strict";
 
 /**
- * Comprehensive Mock-UE Test Suite for PBZReflexQTE.
- * Verifies every module, PBZModsMenu descriptor compliance, invariants,
- * world/reload recovery, native SlomoWorldSubsystem control, switch-counter
- * invulnerability repair, and clean teardown on stop().
+ * Comprehensive Feature-Parity Gating Test Suite for PBZReflexQTE.
+ * Enforces strict UE5 Puerts runtime contracts (PBZHUDLayout/Overlay_0, CanvasPanel,
+ * Image+SlateBrush, value-copy TArray Set(), SlomoWorldSubsystem.RuntimeSlomoData,
+ * SGameAIFunctionLibrary, WaitGameplayEventToActor, DeflectComponent, IsGamePaused)
+ * and verifies 1-to-1 behavioral parity across all 12 functional domains.
  */
 
 const assert = require("assert");
@@ -12,15 +13,43 @@ const path = require("path");
 
 const MOD_ROOT = path.resolve(__dirname, "..", "ProjectPBZ", "Content", "JavaScript", "PBZModsMenu", "Mods", "PBZReflexQTE");
 
-// Prevent main.js from auto-booting on require
 globalThis.__PBZReflexTestAutoBoot = false;
 
-// Mock UE5 + Puerts harness
+class MockValueTArray {
+    constructor(items = []) {
+        this._items = items;
+        this._freed = false;
+    }
+    _assertLive() {
+        if (this._freed) throw new Error("USE_AFTER_FREE");
+    }
+    Num() {
+        this._assertLive();
+        return this._items.length;
+    }
+    Get(i) {
+        this._assertLive();
+        // Value-copy semantics matching UE5 Puerts TArray<FLGAActionEvent>
+        const item = this._items[i];
+        return item && typeof item === "object" ? Object.assign({}, item) : item;
+    }
+    Set(i, val) {
+        this._assertLive();
+        this._items[i] = val;
+    }
+    _raw(i) {
+        return this._items[i];
+    }
+}
+
 function createMockEnv() {
     const files = Object.create(null);
     const logs = [];
     const worldSlomos = new Map();
     let globalDilation = 1.0;
+    let gamePaused = false;
+    let keepSubKeySticky = false;
+    let forcePerfectDeflectCvar = 0;
 
     function createNameObj(name, clsName) {
         return {
@@ -31,45 +60,228 @@ function createMockEnv() {
         };
     }
 
+    const slomoDataView = {
+        _keys: () => Array.from(worldSlomos.keys()),
+        GetMaxIndex: () => slomoDataView._keys().length,
+        IsValidIndex: (i) => i >= 0 && i < slomoDataView._keys().length,
+        GetKey: (i) => slomoDataView._keys()[i]
+    };
+
+    function recomputeDilationFromSub() {
+        let minRate = 1.0;
+        for (const v of worldSlomos.values()) {
+            if (v < minRate) minRate = v;
+        }
+        globalDilation = minRate;
+    }
+
     const SlomoSubsystem = {
         GetName: () => "SlomoWorldSubsystem_0",
         GetClass: () => ({ GetName: () => "SlomoWorldSubsystem" }),
+        RuntimeSlomoData: { SlomoData: slomoDataView },
         ApplySlomo: (token, rate) => {
-            worldSlomos.set(token, rate);
-            let minRate = 1.0;
-            for (const v of worldSlomos.values()) {
-                if (v < minRate) minRate = v;
+            if (rate >= 1.0) {
+                if (!keepSubKeySticky) {
+                    worldSlomos.delete(token);
+                } else {
+                    worldSlomos.set(token, 1.0);
+                }
+            } else {
+                worldSlomos.set(token, rate);
             }
-            globalDilation = minRate;
-        },
-        RemoveSlomo: (token) => {
-            worldSlomos.delete(token);
-            let minRate = 1.0;
-            for (const v of worldSlomos.values()) {
-                if (v < minRate) minRate = v;
-            }
-            globalDilation = minRate;
+            recomputeDilationFromSub();
         }
     };
 
     const downKeys = new Set();
     const playerTags = new Set();
     const looseTags = new Set();
+    const appliedGEs = new Set();
     const triggeredExternal = [];
     const actorsInWorld = [];
+    const waitEventListeners = [];
+    let nearestDodgeFrame = { handle: -1, frame: null };
     let currentTimeSec = 10.0;
+
+    class MockVector2D {
+        constructor(x = 0, y = 0) { this.X = x; this.Y = y; this.__isStruct = true; }
+    }
+    class MockAnchors {
+        constructor(min = new MockVector2D(0, 0), max = new MockVector2D(0, 0)) {
+            if (!(min instanceof MockVector2D) || !(max instanceof MockVector2D)) {
+                throw new TypeError("Anchors requires UE.Vector2D structs");
+            }
+            this.Minimum = min;
+            this.Maximum = max;
+            this.__isStruct = true;
+        }
+    }
+    class MockMargin {
+        constructor(l = 0, t = 0, r = 0, b = 0) {
+            this.Left = l; this.Top = t; this.Right = r; this.Bottom = b; this.__isStruct = true;
+        }
+    }
+    class MockLinearColor {
+        constructor(r = 0, g = 0, b = 0, a = 1) {
+            this.R = r; this.G = g; this.B = b; this.A = a; this.__isStruct = true;
+        }
+    }
+    class MockSlateBrush {
+        constructor() { this.DrawAs = 0; this.__isStruct = true; }
+    }
+    class MockGameplayTag {
+        constructor() { this.TagName = ""; this.__isStruct = true; }
+    }
+    class MockKey {
+        constructor() { this.KeyName = ""; this.__isStruct = true; }
+    }
+
+    class MockImage {
+        constructor() {
+            this.Brush = null;
+            this.ColorAndOpacity = null;
+            this.Visibility = 0;
+            this.Pivot = null;
+        }
+        GetName() { return "EdgeImage"; }
+        GetClass() { return { GetName: () => "Image" }; }
+        SetBrush(b) {
+            if (!(b instanceof MockSlateBrush)) throw new TypeError("SetBrush requires UE.SlateBrush");
+            this.Brush = b;
+        }
+        SetVisibility(v) { this.Visibility = v; }
+        SetColorAndOpacity(c) {
+            if (!(c instanceof MockLinearColor)) throw new TypeError("SetColorAndOpacity requires UE.LinearColor");
+            this.ColorAndOpacity = c;
+        }
+        SetRenderTransformPivot(v) {
+            if (!(v instanceof MockVector2D)) throw new TypeError("SetRenderTransformPivot requires UE.Vector2D");
+            this.Pivot = v;
+        }
+    }
+
+    class MockCanvasPanel {
+        constructor() {
+            this.children = [];
+            this.parent = null;
+            this.Visibility = 0;
+            this.RenderOpacity = 1.0;
+        }
+        GetName() { return "EdgeCanvas"; }
+        GetClass() { return { GetName: () => "CanvasPanel" }; }
+        GetParent() { return this.parent; }
+        SetVisibility(v) { this.Visibility = v; }
+        SetRenderOpacity(o) { this.RenderOpacity = o; }
+        RemoveFromParent() {
+            if (this.parent && Array.isArray(this.parent.children)) {
+                this.parent.children = this.parent.children.filter((s) => s.child !== this);
+            }
+            this.parent = null;
+        }
+        AddChildToCanvas(child) {
+            const slot = {
+                child,
+                anchors: null,
+                alignment: null,
+                autoSize: true,
+                size: null,
+                position: null,
+                zOrder: 0,
+                SetAnchors(a) {
+                    if (!(a instanceof MockAnchors)) throw new TypeError("SetAnchors requires UE.Anchors");
+                    this.anchors = a;
+                },
+                SetAlignment(v) {
+                    if (!(v instanceof MockVector2D)) throw new TypeError("SetAlignment requires UE.Vector2D");
+                    this.alignment = v;
+                },
+                SetAutoSize(flag) { this.autoSize = !!flag; },
+                SetSize(v) {
+                    if (!(v instanceof MockVector2D)) throw new TypeError("SetSize requires UE.Vector2D");
+                    this.size = v;
+                },
+                SetPosition(v) {
+                    if (!(v instanceof MockVector2D)) throw new TypeError("SetPosition requires UE.Vector2D");
+                    this.position = v;
+                },
+                SetZOrder(z) { this.zOrder = z; }
+            };
+            this.children.push(slot);
+            return slot;
+        }
+    }
+
+    class MockOverlay {
+        constructor() { this.children = []; }
+        GetName() { return "Overlay_0"; }
+        GetClass() { return { GetName: () => "Overlay" }; }
+        AddChildToOverlay(child) {
+            child.parent = this;
+            const slot = {
+                child,
+                hAlign: null,
+                vAlign: null,
+                SetHorizontalAlignment(a) { this.hAlign = a; },
+                SetVerticalAlignment(a) { this.vAlign = a; }
+            };
+            this.children.push(slot);
+            return slot;
+        }
+    }
+
+    let hudOverlay = new MockOverlay();
+    let hudLayout = {
+        GetName: () => "PBZHUDLayout_0",
+        GetClass: () => ({ GetName: () => "PBZHUDLayout" }),
+        WidgetTree: {
+            RootWidget: hudOverlay,
+            _widgets: { Overlay_0: hudOverlay }
+        }
+    };
 
     const playerAbilities = [];
     const playerAsc = {
         GetName: () => "PlayerASC",
         GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
         GetActivatableAbilities: () => playerAbilities,
-        HasMatchingGameplayTag: (tag) => playerTags.has(tag && tag.TagName) || looseTags.has(tag && tag.TagName),
-        AddLooseGameplayTag: (tag) => looseTags.add(tag.TagName),
-        RemoveLooseGameplayTag: (tag) => looseTags.delete(tag.TagName),
-        TryActivateExternalActionAbilityInterruptLowerByTag: (tag, ia, prio) => {
-            triggeredExternal.push({ tag: tag && tag.TagName, ia, prio });
+        HasMatchingGameplayTag: (tag) => {
+            if (!(tag instanceof MockGameplayTag)) throw new TypeError("HasMatchingGameplayTag requires UE.GameplayTag");
+            return playerTags.has(tag.TagName) || looseTags.has(tag.TagName);
+        },
+        AddLooseGameplayTag: (tag) => {
+            if (!(tag instanceof MockGameplayTag)) throw new TypeError("AddLooseGameplayTag requires UE.GameplayTag");
+            looseTags.add(tag.TagName);
+        },
+        RemoveLooseGameplayTag: (tag) => {
+            if (!(tag instanceof MockGameplayTag)) throw new TypeError("RemoveLooseGameplayTag requires UE.GameplayTag");
+            looseTags.delete(tag.TagName);
+        },
+        MakeEffectContext: () => ({ __isEffectCtx: true }),
+        BP_ApplyGameplayEffectToSelf: (cls, _lvl, _ctx) => {
+            const k = (cls && cls._path) || "GE";
+            appliedGEs.add(k);
+            playerTags.add("CharacterState.EditorDebug.Deflect.AlwaysPerfect");
             return true;
+        },
+        RemoveActiveGameplayEffectBySourceEffect: (cls) => {
+            const k = (cls && cls._path) || "GE";
+            appliedGEs.delete(k);
+            playerTags.delete("CharacterState.EditorDebug.Deflect.AlwaysPerfect");
+            return 1;
+        },
+        TryActivateExternalActionAbilityInterruptLowerByTag: (tag, ia, prio) => {
+            if (!(tag instanceof MockGameplayTag)) throw new TypeError("Requires UE.GameplayTag");
+            triggeredExternal.push({ tag: tag.TagName, ia, prio });
+            return true;
+        }
+    };
+
+    const deflectComp = {
+        GetName: () => "DeflectComponent_0",
+        GetClass: () => ({ GetName: () => "DeflectComponent" }),
+        GetNearestValidReceivedFrame: (_angle, _dist, _allow, _exclude, outRef) => {
+            outRef.value = nearestDodgeFrame.frame;
+            return nearestDodgeFrame.handle;
         }
     };
 
@@ -80,6 +292,11 @@ function createMockEnv() {
         ActorLocation: { X: 0, Y: 0, Z: 0 },
         IA_Dodge: { Name: "IA_Dodge" },
         GetAbilitySystemComponent: () => playerAsc,
+        GetComponentByClass: (cls) => {
+            if (cls === "DeflectComponent") return deflectComp;
+            if (cls === "AbilityInputComponent") return playerChar.AbilityInputComponent || null;
+            return null;
+        },
         GetDistanceTo: (other) => {
             const loc = other.ActorLocation || { X: 0, Y: 0, Z: 0 };
             return Math.sqrt(loc.X * loc.X + loc.Y * loc.Y + loc.Z * loc.Z);
@@ -88,7 +305,10 @@ function createMockEnv() {
 
     const pc = {
         ...createNameObj("PBZPlayerController_0", "PBZPlayerController"),
-        IsInputKeyDown: (k) => downKeys.has(k && k.KeyName),
+        IsInputKeyDown: (k) => {
+            if (!(k instanceof MockKey)) throw new TypeError("IsInputKeyDown requires UE.Key");
+            return downKeys.has(k.KeyName);
+        },
         K2_GetPawn: () => playerChar
     };
 
@@ -112,53 +332,13 @@ function createMockEnv() {
         }
     };
 
-    const spawnedWidgets = [];
-
-    class MockUserWidget {
-        constructor() {
-            this.Visibility = 3;
-            this.InViewport = false;
-            this.WidgetTree = { RootWidget: null };
-        }
-        GetName() { return "EdgeWidget"; }
-        GetClass() { return { GetName: () => "UserWidget" }; }
-        SetVisibility(v) { this.Visibility = v; }
-        AddToViewport() { this.InViewport = true; spawnedWidgets.push(this); }
-        RemoveFromParent() { this.InViewport = false; }
-    }
-
-    class MockCanvasPanel {
-        constructor() { this.children = []; }
-        GetName() { return "Canvas"; }
-        GetClass() { return { GetName: () => "CanvasPanel" }; }
-        AddChildToCanvas(child) {
-            const slot = {
-                child,
-                anchors: null,
-                offsets: null,
-                zOrder: 0,
-                SetAnchors(a) { this.anchors = a; },
-                SetOffsets(o) { this.offsets = o; },
-                SetZOrder(z) { this.zOrder = z; }
-            };
-            this.children.push(slot);
-            return slot;
-        }
-    }
-
-    class MockBorder {
-        constructor() { this.BrushColor = null; }
-        GetName() { return "BorderStrip"; }
-        GetClass() { return { GetName: () => "Border" }; }
-        SetBrushColor(c) { this.BrushColor = c; }
-    }
-
     const rawUE = {
         KismetSystemLibrary: {
-            IsValid: (o) => !!o && o.__invalid !== true,
+            IsValid: (o) => !!o && o.__invalid !== true && o.__isStruct !== true,
             GetProjectContentDirectory: () => "C:/PBZ/ProjectPBZ/Content/",
             GetProjectSavedDirectory: () => "C:/Saved/",
-            ConvertToAbsolutePath: (p) => p
+            ConvertToAbsolutePath: (p) => p,
+            GetConsoleVariableIntValue: (name) => name === "pbz.ForcePerfectDeflect" ? forcePerfectDeflectCvar : 0
         },
         BlueprintPathsLibrary: {
             FileExists: (p) => Object.prototype.hasOwnProperty.call(files, p)
@@ -177,7 +357,9 @@ function createMockEnv() {
         GameplayStatics: {
             GetPlayerController: () => pc,
             GetPlayerCharacter: () => playerChar,
+            GetPlayerPawn: () => playerChar,
             GetTimeSeconds: () => currentTimeSec,
+            IsGamePaused: () => gamePaused,
             GetGlobalTimeDilation: () => globalDilation,
             SetGlobalTimeDilation: (_w, d) => { globalDilation = d; },
             GetWorldSubsystem: (_w, _cls) => SlomoSubsystem,
@@ -190,22 +372,95 @@ function createMockEnv() {
         SlomoWorldSubsystem: {
             StaticClass: () => "SlomoWorldSubsystem"
         },
+        PBZCharacter_NPC: {
+            StaticClass: () => "PBZCharacter_NPC"
+        },
+        PBZCharacter: {
+            StaticClass: () => "PBZCharacter"
+        },
         Character: {
             StaticClass: () => "Character"
         },
         Object: {
-            StaticClass: () => "Object"
+            StaticClass: () => "Object",
+            Find: () => undefined,
+            Load: () => undefined
+        },
+        Class: {
+            Load: () => undefined
+        },
+        SGameAIFunctionLibrary: {
+            GetClassDefaultObject: (cls) => (cls && typeof cls.GetDefaultObject === "function" ? cls.GetDefaultObject() : null)
+        },
+        PBZAbilityBlueprintLibrary: {
+            AddLooseGameplayTag: (actor, tag) => {
+                if (!(tag instanceof MockGameplayTag)) throw new TypeError("AddLooseGameplayTag requires UE.GameplayTag");
+                if (actor === playerChar) looseTags.add(tag.TagName);
+            },
+            RemoveLooseGameplayTag: (actor, tag) => {
+                if (!(tag instanceof MockGameplayTag)) throw new TypeError("RemoveLooseGameplayTag requires UE.GameplayTag");
+                if (actor === playerChar) looseTags.delete(tag.TagName);
+            }
+        },
+        AbilityInputComponent: {
+            StaticClass: () => "AbilityInputComponent"
+        },
+        DeflectComponent: {
+            StaticClass: () => "DeflectComponent"
+        },
+        AbilityAsync_WaitGameplayEvent: {
+            WaitGameplayEventToActor: (actor, tag) => {
+                if (!(tag instanceof MockGameplayTag)) throw new TypeError("WaitGameplayEventToActor requires UE.GameplayTag");
+                const handlers = [];
+                const task = {
+                    actor,
+                    tag: tag.TagName,
+                    activated: false,
+                    EventReceived: { Add: (fn) => handlers.push(fn) },
+                    Activate: () => { task.activated = true; },
+                    _emit: () => handlers.forEach((h) => h())
+                };
+                waitEventListeners.push(task);
+                return task;
+            }
         },
         GE_PerfectDash_C: {
             GetDefaultObject: () => perfectDashCdo
         },
-        UserWidget: MockUserWidget,
-        CanvasPanel: MockCanvasPanel,
-        Border: MockBorder,
+        PBZHUDLayout: {
+            GetHUDLayout: () => hudLayout
+        },
+        Widget: {
+            Find: (name, tree) => (tree && tree._widgets ? tree._widgets[name] : null)
+        },
+        CanvasPanel: Object.assign(MockCanvasPanel, { StaticClass: () => MockCanvasPanel }),
+        Image: Object.assign(MockImage, { StaticClass: () => MockImage }),
+        SlateBrush: MockSlateBrush,
+        ESlateBrushDrawType: {
+            NoDrawType: 0,
+            Image: 1,
+            Border: 2,
+            Box: 3,
+            RoundedBox: 4
+        },
+        ESlateVisibility: {
+            Visible: 0,
+            Collapsed: 1,
+            Hidden: 2,
+            HitTestInvisible: 3,
+            SelfHitTestInvisible: 4
+        },
+        EHorizontalAlignment: { HAlign_Fill: 0 },
+        EVerticalAlignment: { VAlign_Fill: 0 },
+        Vector2D: MockVector2D,
+        Anchors: MockAnchors,
+        Margin: MockMargin,
+        LinearColor: MockLinearColor,
+        GameplayTag: MockGameplayTag,
+        Key: MockKey,
         NewObject: (cls) => new cls()
     };
 
-    // Strict Puerts Proxy: accessing any unknown UE.<Prop> throws exactly like Puerts UE5!
     const UE = new Proxy(rawUE, {
         get(target, prop) {
             if (typeof prop === "symbol" || prop === "then") return target[prop];
@@ -236,6 +491,16 @@ function createMockEnv() {
     globalThis.__PBZReflexTestPuerts = puerts;
 
     return {
+        MockVector2D,
+        MockAnchors,
+        MockMargin,
+        MockLinearColor,
+        MockSlateBrush,
+        MockGameplayTag,
+        MockKey,
+        MockCanvasPanel,
+        MockImage,
+        MockOverlay,
         UE,
         files,
         logs,
@@ -243,17 +508,24 @@ function createMockEnv() {
         downKeys,
         playerTags,
         looseTags,
+        appliedGEs,
         triggeredExternal,
         actorsInWorld,
         playerAbilities,
+        waitEventListeners,
         playerChar,
         pc,
         worldObj,
         combatConfig,
         perfectDashCdo,
-        spawnedWidgets,
+        getHudOverlay: () => hudOverlay,
+        setHudLayout: (hl) => { hudLayout = hl; },
         getGlobalDilation: () => globalDilation,
         setGlobalDilation: (v) => { globalDilation = v; },
+        setGamePaused: (p) => { gamePaused = !!p; },
+        setStickySubKey: (v) => { keepSubKeySticky = !!v; },
+        setForcePerfectCvar: (v) => { forcePerfectDeflectCvar = v | 0; },
+        setNearestDodgeFrame: (handle, frame = null) => { nearestDodgeFrame = { handle, frame }; },
         setGameTime: (v) => { currentTimeSec = v; },
         setWorld: (w) => {
             puerts.argv.getByName = (name) => name === "GameInstance" ? { GetWorld: () => w } : undefined;
@@ -290,11 +562,15 @@ function runSuite() {
         const mainMod = require(path.join(MOD_ROOT, "main.js"));
 
         // 1. Config defaults & INI roundtrip
-        test("1. Config schema defaults & INI roundtrip", () => {
+        test("1. Config schema defaults & INI roundtrip match v1.8.3 battle-tested timing", () => {
             const defs = configMod.createDefaults();
-            assert.strictEqual(defs.RedRate, "0.5");
-            assert.strictEqual(defs.DarkLeadMs, 30);
+            assert.strictEqual(defs.RedRate, "0.2");
+            assert.strictEqual(defs.BlueRate, "0.2");
+            assert.strictEqual(defs.DarkRate, "0.25");
+            assert.strictEqual(defs.MinSlowMs, 100);
             assert.strictEqual(defs.StandardLeadMs, 150);
+            assert.strictEqual(defs.DarkLeadMs, 30);
+            assert.strictEqual(defs.GasProbe, false);
             assert.strictEqual(defs.SwitchCounterInvuln, true);
             const ini = configMod.serializeIni(defs);
             const parsed = configMod.parseIniText(ini);
@@ -309,13 +585,15 @@ function runSuite() {
                 DarkLeadMs: -25,
                 MinSlowMs: 99999,
                 ParryWindow: "InvalidOpt",
-                InstantRelease: "false"
+                InstantRelease: "false",
+                GasProbe: "on"
             });
             assert.strictEqual(norm.RedProb, 100);
             assert.strictEqual(norm.DarkLeadMs, 0);
             assert.strictEqual(norm.MinSlowMs, 2000);
             assert.strictEqual(norm.ParryWindow, "2");
             assert.strictEqual(norm.InstantRelease, false);
+            assert.strictEqual(norm.GasProbe, true);
         });
 
         // 3. PBZModsMenu descriptor compliance check
@@ -329,7 +607,7 @@ function runSuite() {
 
             const cfgMgr = configMod.createConfigManager(null);
             cfgMgr.loadFromDisk(true);
-            assert.ok(Object.prototype.hasOwnProperty.call(env.files, "C:/Saved/PBZModsMenu/Settings/PBZReflexQTE.ini"));
+            assert.ok(Object.prototype.hasOwnProperty.call(env.files, "C:/Saved/PBZModsMenu/Settings/PBZReflexQTE.txt"));
 
             for (const s of desc.settings) {
                 if (s.type === "heading") {
@@ -345,26 +623,22 @@ function runSuite() {
                 } else if (s.type === "number") {
                     assert.ok(s.step > 0 && s.min <= s.max);
                     assert.ok(s.default >= s.min && s.default <= s.max);
-                    if (s.suffix) {
-                        assert.ok(s.suffix.length <= 8 && !/[<>]/.test(s.suffix));
-                    }
+                    if (s.suffix) assert.ok(s.suffix.length <= 8 && !/[<>]/.test(s.suffix));
                 } else if (s.type === "toggle") {
                     assert.strictEqual(typeof s.default, "boolean");
                 }
             }
         });
 
-        // 4. Native SlomoWorldSubsystem control + token release
-        test("4. SlomoWorldSubsystem ApplySlomo & clean RemoveSlomo release", () => {
+        // 4. Native SlomoWorldSubsystem control + ApplySlomo(token, 1.0) release
+        test("4. SlomoWorldSubsystem ApplySlomo & ApplySlomo(1.0) release", () => {
             const ctrl = slomoMod.createSlomoController(null);
-            ctrl.start(env.worldObj, 0.5, 800, "red", 1000);
+            ctrl.start(env.worldObj, 0.2, 800, "red", 1000);
             assert.strictEqual(ctrl.isActive(), true);
-            assert.strictEqual(env.worldSlomos.get("PBZReflexQTE.Slow"), 0.5);
-            assert.strictEqual(env.getGlobalDilation(), 0.5);
+            assert.strictEqual(env.worldSlomos.get("PBZReflexQTE.Slow"), 0.2);
+            assert.strictEqual(env.getGlobalDilation(), 0.2);
 
-            // Maintains during duration
             assert.strictEqual(ctrl.maintain(env.worldObj, 1400), true);
-            // Auto releases past timeout
             assert.strictEqual(ctrl.maintain(env.worldObj, 1850), false);
             assert.strictEqual(ctrl.isActive(), false);
             assert.strictEqual(env.worldSlomos.has("PBZReflexQTE.Slow"), false);
@@ -373,14 +647,15 @@ function runSuite() {
 
         // 5. Preserve slower game-owned time dilation
         test("5. Slomo respects slower game-owned time dilation", () => {
-            env.setGlobalDilation(0.25);
+            env.setGlobalDilation(0.15);
             const ctrl = slomoMod.createSlomoController(null);
-            ctrl.start(env.worldObj, 0.6, 800, "dark", 2000);
-            assert.strictEqual(ctrl.getRate(), 0.25);
+            ctrl.start(env.worldObj, 0.5, 800, "dark", 2000);
+            assert.strictEqual(ctrl.getRate(), 0.15);
             ctrl.release(env.worldObj, "test");
+            env.setGlobalDilation(1.0);
         });
 
-        // 6. Scanner detects red/blue/dark attacks and honors glow + DarkLeadMs=30
+        // 6. Scanner differentiates red/blue/dark & honors DarkLeadMs=30
         test("6. Scanner differentiates StandardLeadMs=150 vs DarkLeadMs=30 & particle glow", () => {
             const scanner = scannerMod.createEnemyScanner(null);
             const cfg = configMod.createDefaults();
@@ -425,22 +700,18 @@ function runSuite() {
             };
             env.actorsInWorld.push(env.playerChar, boss);
 
-            // At elapsed 0.90s with DarkLeadMs=30 (triggerAt=0.97s), MUST NOT trigger too early!
-            let hit = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 5000);
-            assert.strictEqual(hit, null);
+            assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 5000), null);
 
-            // At elapsed 0.98s (>= 0.97s), dark slow-mo triggers cleanly
             darkTimeline.CurrentTime = 0.98;
-            hit = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 5100);
+            const hit = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 5100);
             assert.ok(hit && hit.color === "dark");
-            assert.strictEqual(hit.rate, 0.5);
+            assert.strictEqual(hit.rate, 0.25);
         });
 
-        // 7. Scanner respects late warning particle (never slow before glow starts)
+        // 7. Scanner clamps trigger time to warning glow appearance
         test("7. Scanner clamps trigger time to warning glow appearance", () => {
             const scanner = scannerMod.createEnemyScanner(null);
-            const cfg = configMod.createDefaults();
-            cfg.DarkLeadMs = 200; // would want 0.80s, but glow starts at 0.92s
+            const cfg = Object.assign(configMod.createDefaults(), { DarkLeadMs: 200 });
             env.actorsInWorld.length = 0;
 
             const tl = {
@@ -461,7 +732,7 @@ function runSuite() {
                     }
                 ]
             };
-            const enemy = {
+            env.actorsInWorld.push({
                 GetName: () => "Enemy_Clamp",
                 GetClass: () => ({ GetName: () => "BP_Enemy_C" }),
                 ActorLocation: { X: 200, Y: 0, Z: 0 },
@@ -474,15 +745,14 @@ function runSuite() {
                         PrimaryInstance: { GetName: () => "GA_Atk", GetClass: () => ({ GetName: () => "GA_Atk" }), Timeline: tl }
                     }]
                 })
-            };
-            env.actorsInWorld.push(enemy);
+            });
             assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 6000), null);
             tl.CurrentTime = 0.93;
             const res = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 6050);
             assert.ok(res && res.color === "dark");
         });
 
-        // 8. Ally / Friendly NPC filtering
+        // 8. Ally filtering
         test("8. Scanner filters out friendly allies while preserving real bosses", () => {
             const scanner = scannerMod.createEnemyScanner(null);
             const cfg = configMod.createDefaults();
@@ -498,7 +768,7 @@ function runSuite() {
                     DeflectBulletType: 3
                 }]
             };
-            const companion = {
+            env.actorsInWorld.push({
                 GetName: () => "Companion_Mu",
                 GetClass: () => ({ GetName: () => "BP_AllyCompanion_C" }),
                 ActorLocation: { X: 100, Y: 0, Z: 0 },
@@ -511,23 +781,21 @@ function runSuite() {
                         PrimaryInstance: { GetName: () => "GA_CompanionAtk", GetClass: () => ({ GetName: () => "GA_CompanionAtk" }), Timeline: allyTimeline }
                     }]
                 })
-            };
-            env.actorsInWorld.push(companion);
+            });
             assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 7000), null);
         });
 
         // 9. Early exit Channel 1: edge-triggered keys ignore pre-held keys
-        test("9. EarlyExit ignores pre-held keys and triggers on fresh input edge", () => {
+        test("9. EarlyExit ignores pre-held keys and triggers on fresh matching input", () => {
             const qteExit = exitMod.createEarlyExitMonitor(null);
             const cfg = configMod.createDefaults();
             env.downKeys.clear();
             env.downKeys.add("LeftShift"); // Held before slow-mo began
-            qteExit.captureBaseline(env.pc, env.playerChar, "Smart");
+            qteExit.captureBaseline(env.pc, env.playerChar, "Smart", "dark");
 
-            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg), null);
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "dark"), null);
             env.downKeys.add("RightMouseButton");
-            const trig = qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg);
-            assert.strictEqual(trig, "input:RightMouseButton");
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "dark"), "input:RightMouseButton");
             env.downKeys.clear();
         });
 
@@ -536,7 +804,7 @@ function runSuite() {
             const qteExit = exitMod.createEarlyExitMonitor(null);
             const cfg = configMod.createDefaults();
             env.playerAbilities.length = 0;
-            qteExit.captureBaseline(env.pc, env.playerChar, "Smart");
+            qteExit.captureBaseline(env.pc, env.playerChar, "Smart", "dark");
 
             env.playerAbilities.push({
                 ActiveCount: 1,
@@ -545,7 +813,7 @@ function runSuite() {
                     GetClass: () => ({ GetName: () => "GA_Hun_HeiMoShang_SWT_C" })
                 }
             });
-            const trig = qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg);
+            const trig = qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "dark");
             assert.ok(trig && trig.startsWith("ability:"));
             env.playerAbilities.length = 0;
         });
@@ -555,7 +823,7 @@ function runSuite() {
             const qteExit = exitMod.createEarlyExitMonitor(null);
             const cfg = Object.assign(configMod.createDefaults(), { ReleasePolicy: "KeysOnly" });
             env.playerAbilities.length = 0;
-            qteExit.captureBaseline(env.pc, env.playerChar, "KeysOnly");
+            qteExit.captureBaseline(env.pc, env.playerChar, "KeysOnly", "blue");
             env.playerAbilities.push({
                 ActiveCount: 1,
                 PrimaryInstance: {
@@ -563,25 +831,34 @@ function runSuite() {
                     GetClass: () => ({ GetName: () => "GA_Hun_Deflect_C" })
                 }
             });
-            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg), null);
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "blue"), null);
             env.playerAbilities.length = 0;
         });
 
-        // 12. 3-Layer Edge FX widget lifecycle
-        test("12. EdgeFX renders 3 layers x 4 edges without text widgets and cleans up", () => {
+        // 12. PBZHUDLayout Overlay_0 3-Layer Image Edge FX lifecycle
+        test("12. EdgeFX attaches CanvasPanel to PBZHUDLayout/Overlay_0 with 12 Image strips and collapses cleanly", () => {
+            const overlay = env.getHudOverlay();
+            overlay.children.length = 0;
             const fx = edgeMod.createEdgeFxController(null);
-            assert.strictEqual(fx.show(env.pc, "dark", true, 1.0), true);
+
+            assert.strictEqual(fx.start(env.worldObj, "dark", true, 1000), true);
             assert.strictEqual(fx.isVisible(), true);
             assert.strictEqual(fx.getLayerCount(), 3);
-            assert.strictEqual(env.spawnedWidgets.length, 1);
-            assert.strictEqual(env.spawnedWidgets[0].WidgetTree.RootWidget.children.length, 12);
-            fx.hide();
+            assert.strictEqual(overlay.children.length, 1);
+
+            const canvas = overlay.children[0].child;
+            assert.strictEqual(canvas.Visibility, env.UE.ESlateVisibility.HitTestInvisible);
+            assert.strictEqual(canvas.children.length, 12);
+
+            fx.cancel(true, 1020);
             assert.strictEqual(fx.isVisible(), false);
+            assert.strictEqual(canvas.Visibility, env.UE.ESlateVisibility.Collapsed);
+
             fx.destroyOverlay();
-            assert.strictEqual(env.spawnedWidgets[0].InViewport, false);
+            assert.strictEqual(overlay.children.length, 0);
         });
 
-        // 13. Defense windows scaling, 3-level struct write-back, and Always tag
+        // 13. Defense windows scaling, 3-level struct write-back, and restore
         test("13. Defense scales parry frames, GE_PerfectDash 3-level struct, spam cooldown & restores", () => {
             const def = defenseMod.createDefenseManager(null);
             const cfg = configMod.createDefaults();
@@ -589,7 +866,7 @@ function runSuite() {
             cfg.EvadeWindow = "3";
             cfg.SpamGuardCd = "Off";
 
-            def.tick(env.playerChar, cfg, false, 10000);
+            def.tick(env.playerChar, cfg, false, 10000, env.worldObj);
             assert.strictEqual(env.combatConfig["Deflect Perfect Window Frames"], 20);
             assert.strictEqual(env.combatConfig["Deflect Perfect Window Frames On Break"], 12);
             assert.strictEqual(env.combatConfig["Deflect Quickclick Punish Cooldown"], 0);
@@ -605,70 +882,74 @@ function runSuite() {
         test("14. AssistScope SlowMoOnly stays active during 1.2s grace then restores stock", () => {
             const def = defenseMod.createDefenseManager(null);
             const cfg = Object.assign(configMod.createDefaults(), { AssistScope: "SlowMoOnly", ParryWindow: "2" });
-            def.tick(env.playerChar, cfg, true, 20000);
+            def.tick(env.playerChar, cfg, true, 20000, env.worldObj);
             assert.strictEqual(env.combatConfig["Deflect Perfect Window Frames"], 20);
-            // Still inside 1200ms grace
-            def.tick(env.playerChar, cfg, false, 20800);
+            def.tick(env.playerChar, cfg, false, 20800, env.worldObj);
             assert.strictEqual(env.combatConfig["Deflect Perfect Window Frames"], 20);
-            // Past 1200ms grace -> restored to stock 10
-            def.tick(env.playerChar, cfg, false, 21300);
+            def.tick(env.playerChar, cfg, false, 21300, env.worldObj);
             assert.strictEqual(env.combatConfig["Deflect Perfect Window Frames"], 10);
             def.restoreAll(env.playerChar);
         });
 
         // 15. PerfectDodge bridge never interrupts active *_SWT* or *GuardPoint*
-        test("15. PerfectEvadeAssist never interrupts *_SWT* or *GuardPoint*", () => {
+        test("15. PerfectEvadeAssist never interrupts *_SWT* or *GuardPoint* and prefers AbilityInputComponent", () => {
             const def = defenseMod.createDefenseManager(null);
-            env.triggeredExternal.length = 0;
-            env.playerTags.add("GameplayEvent.Ability.Action.Deflect.Frame.Dodge.Defender");
-            env.playerTags.add("Buff.PerfectDash");
+            const bridged = [];
+            const origInputComp = env.playerChar.AbilityInputComponent;
+            const origLoad = env.UE.Object.Load;
+            const iaDodgeAsset = {
+                GetName: () => "IA_Dodge",
+                GetClass: () => ({ GetName: () => "InputAction" })
+            };
+            env.playerChar.AbilityInputComponent = {
+                GetName: () => "AbilityInputComp_0",
+                GetClass: () => ({ GetName: () => "AbilityInputComponent" }),
+                TryActivateExternalActionAbilityInterruptLowerByTag: (tag, ia, prio) => {
+                    bridged.push({ tag: tag && tag.TagName, ia, prio });
+                    return true;
+                }
+            };
+            env.UE.Object.Load = (p) => p === "/PBZDeflectSystem/Input/IA_Dodge.IA_Dodge" ? iaDodgeAsset : undefined;
 
-            // While _SWT is active -> MUST block bridge
-            env.playerAbilities.length = 0;
-            env.playerAbilities.push({
-                ActiveCount: 1,
-                PrimaryInstance: { GetName: () => "GA_Hun_BaiYing_SWT_Power_C_0", GetClass: () => ({ GetName: () => "GA_Hun_BaiYing_SWT_Power_C" }) }
-            });
-            assert.strictEqual(def.checkPerfectEvadeBridge(env.playerChar, 30000, true), false);
-            assert.strictEqual(env.triggeredExternal.length, 0);
+            try {
+                env.triggeredExternal.length = 0;
+                env.setGameTime(30.0);
+                env.setNearestDodgeFrame(7, { HitGameTime: 30.05, IsHit: false });
+                env.playerTags.add("CharacterState.Stand.Invulnerable.Dodge.Perfect");
 
-            // Once _SWT ends -> safe to bridge
-            env.playerAbilities.length = 0;
-            assert.strictEqual(def.checkPerfectEvadeBridge(env.playerChar, 30200, true), true);
-            assert.strictEqual(env.triggeredExternal.length, 1);
-            assert.strictEqual(env.triggeredExternal[0].tag, "Ability.Action.Hun.PerfectDodge");
-            env.playerTags.clear();
+                env.playerAbilities.length = 0;
+                env.playerAbilities.push({
+                    ActiveCount: 1,
+                    PrimaryInstance: { GetName: () => "GA_Hun_BaiYing_SWT_Power_C_0", GetClass: () => ({ GetName: () => "GA_Hun_BaiYing_SWT_Power_C" }) }
+                });
+                assert.strictEqual(def.checkPerfectEvadeBridge(env.playerChar, 30000, true, env.worldObj), false);
+                assert.strictEqual(bridged.length, 0);
+
+                env.playerAbilities.length = 0;
+                assert.strictEqual(def.checkPerfectEvadeBridge(env.playerChar, 30200, true, env.worldObj), true);
+                assert.strictEqual(bridged.length, 1);
+                assert.strictEqual(bridged[0].tag, "Ability.Action.Hun.PerfectDodge");
+                assert.strictEqual(bridged[0].ia, iaDodgeAsset);
+                assert.strictEqual(bridged[0].prio, -5);
+            } finally {
+                env.setNearestDodgeFrame(-1, null);
+                env.playerTags.clear();
+                env.playerAbilities.length = 0;
+                if (origInputComp === undefined) delete env.playerChar.AbilityInputComponent;
+                else env.playerChar.AbilityInputComponent = origInputComp;
+                env.UE.Object.Load = origLoad;
+            }
         });
 
-        // 16. SwitchCounterInvuln: gap bridging + SpecialPerform coverage + STRICT invariants
-        test("16. SwitchCounterInvuln repairs <60ms gap & perform invuln without touching startup GP or InSpecialPerform", () => {
+        // 16. SwitchCounterInvuln: gap bridging (+0.01s overlap) + SpecialPerform + invariants
+        test("16. SwitchCounterInvuln seals <60ms gap with +0.01s overlap & extends SpecialPerform invuln", () => {
             const sw = switchMod.createSwitchInvulnManager(null);
 
-            const startupInvuln = {
-                GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }),
-                StartTime: 0.000,
-                Duration: 0.396
-            };
-            const startupTag = {
-                GetClass: () => ({ GetName: () => "LGAAction_GameplayTags" }),
-                StartTime: 0.000,
-                Duration: 0.396
-            };
-            const performInvuln = {
-                GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }),
-                StartTime: 0.414,
-                Duration: 1.500
-            };
-            const performTag = {
-                GetClass: () => ({ GetName: () => "LGAAction_GameplayTags" }),
-                StartTime: 0.414,
-                Duration: 1.500
-            };
-            const specialPerform = {
-                GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }),
-                StartTime: 0.414,
-                Duration: 1.200
-            };
+            const startupInvuln = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.000, Duration: 0.396 };
+            const startupTag = { GetClass: () => ({ GetName: () => "LGAAction_GameplayTags" }), StartTime: 0.000, Duration: 0.396 };
+            const performInvuln = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.414, Duration: 1.500 };
+            const performTag = { GetClass: () => ({ GetName: () => "LGAAction_GameplayTags" }), StartTime: 0.414, Duration: 1.500 };
+            const specialPerform = { GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }), StartTime: 0.414, Duration: 1.200 };
 
             const swtTimeline = {
                 GetName: () => "TL_HeiMoShang_SWT",
@@ -676,28 +957,28 @@ function runSuite() {
                 Actions: [startupInvuln, startupTag, performInvuln, performTag, specialPerform]
             };
 
-            const ability = {
-                GetName: () => "GA_Hun_HeiMoShang_SWT_C_0",
-                GetClass: () => ({ GetName: () => "GA_Hun_HeiMoShang_SWT_C" }),
-                Timeline: swtTimeline
-            };
-
             env.playerAbilities.length = 0;
-            env.playerAbilities.push({ ActiveCount: 0, PrimaryInstance: ability });
+            env.playerAbilities.push({
+                ActiveCount: 0,
+                PrimaryInstance: {
+                    GetName: () => "GA_Hun_HeiMoShang_SWT_C_0",
+                    GetClass: () => ({ GetName: () => "GA_Hun_HeiMoShang_SWT_C" }),
+                    Timeline: swtTimeline
+                }
+            });
 
             sw.tick(env.playerChar, true, 40000);
 
-            // Invariant 1: Startup gap bridged from 0.396s -> 0.414s (18ms fill), NOT stretched to 3.15s
-            assert.ok(Math.abs(startupInvuln.Duration - 0.414) < 0.001);
+            // Invariant 1: 18ms gap bridged with +0.01s overlap (0.414 + 0.010 = 0.424s), NOT stretched to montage end
+            assert.ok(Math.abs(startupInvuln.Duration - 0.424) < 0.001);
             // Invariant 2: Startup tag untouched
             assert.ok(Math.abs(startupTag.Duration - 0.396) < 0.001);
             // Invariant 3: GAA_InSpecialPerform_C untouched
             assert.ok(Math.abs(specialPerform.Duration - 1.200) < 0.001);
-            // Invariant 4: Perform-phase invuln + paired tag extended to montage end (3.150 - 0.414 = 2.736s)
+            // Invariant 4: Perform-phase invuln + paired tag extended to montage end 3.150
             assert.ok(Math.abs((performInvuln.StartTime + performInvuln.Duration) - 3.150) < 0.001);
             assert.ok(Math.abs((performTag.StartTime + performTag.Duration) - 3.150) < 0.001);
 
-            // Disable restores all exact baseline durations
             sw.tick(env.playerChar, false, 40600);
             assert.ok(Math.abs(startupInvuln.Duration - 0.396) < 0.001);
             assert.ok(Math.abs(performInvuln.Duration - 1.500) < 0.001);
@@ -705,19 +986,11 @@ function runSuite() {
             env.playerAbilities.length = 0;
         });
 
-        // 17. SwitchCounterInvuln ignores >=60ms intentional gaps between separate windows
+        // 17. SwitchCounterInvuln ignores >=60ms intentional gaps
         test("17. SwitchCounterInvuln does NOT bridge gaps >= 60ms", () => {
             const sw = switchMod.createSwitchInvulnManager(null);
-            const first = {
-                GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }),
-                StartTime: 0.0,
-                Duration: 0.30
-            };
-            const second = {
-                GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }),
-                StartTime: 0.45, // 150ms gap
-                Duration: 0.40
-            };
+            const first = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.0, Duration: 0.30 };
+            const second = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.45, Duration: 0.40 };
             sw.processTimeline({
                 key: "GA_Other_SWT_C::tl",
                 tl: { GetName: () => "tl", SequenceLength: 1.5, Actions: [first, second] },
@@ -734,7 +1007,6 @@ function runSuite() {
             rt.start();
             assert.strictEqual(rt.isRunning(), true);
 
-            // Trigger slow-mo via orchestrator step
             env.actorsInWorld.length = 0;
             const tl = {
                 CurrentTime: 0.90,
@@ -762,11 +1034,10 @@ function runSuite() {
             });
 
             env.setGameTime(20.0);
-            rt.step(); // Initializes world baseline
-            rt.step(); // Scans active attack
+            rt.step();
+            rt.step();
             assert.strictEqual(mods.slomo.isActive(), true);
 
-            // Simulate same-map save reload (game time jumps backwards, enemy state resets)
             tl.CurrentTime = 0.0;
             env.setGameTime(2.0);
             rt.step();
@@ -789,8 +1060,8 @@ function runSuite() {
             assert.ok(env.files[keys[keys.length - 1]].includes("[PBZReflexQTE] [INFO] Smoke log entry"));
         });
 
-        // 20. Strict Puerts Proxy + real UE5 ActivatableAbilities.Items / NonReplicatedInstances
-        test("20. Strict Puerts UE Proxy never throws on missing types & parses GAS ActivatableAbilities.Items", () => {
+        // 20. Strict Puerts Proxy + ActivatableAbilities.Items / NonReplicatedInstances
+        test("20. Strict Puerts UE Proxy never throws & parses GAS ActivatableAbilities.Items", () => {
             const scanner = scannerMod.createEnemyScanner(null);
             const sw = switchMod.createSwitchInvulnManager(null);
             const cfg = configMod.createDefaults();
@@ -830,7 +1101,6 @@ function runSuite() {
             const res = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 95000);
             assert.ok(res && res.color === "dark");
 
-            // Also verify NonReplicatedInstances on player ActivatableAbilities.Items for switch_invuln
             const invStart = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.0, Duration: 0.396 };
             const invPerf = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.414, Duration: 1.2 };
             const spPerf = { GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }), StartTime: 0.414, Duration: 1.0 };
@@ -857,10 +1127,906 @@ function runSuite() {
                 }
             };
             sw.tick(realGasPlayer, true, 96000);
-            assert.ok(Math.abs(invStart.Duration - 0.414) < 0.001);
+            assert.ok(Math.abs(invStart.Duration - 0.424) < 0.001);
             assert.ok(Math.abs((invPerf.StartTime + invPerf.Duration) - 2.5) < 0.001);
             sw.restoreAll();
             env.actorsInWorld.length = 0;
+        });
+
+        // 21. FLGAActionEvent structs, world-clock elapsed tracking, UObject NiagaraSystem & ApplySlomo(1.0)
+        test("21. Unwraps FLGAActionEvent structs, tracks elapsed time, resolves UObject Niagara & releases via ApplySlomo(1.0)", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const sw = switchMod.createSwitchInvulnManager(null);
+            const slomo = slomoMod.createSlomoController(null);
+            const cfg = configMod.createDefaults();
+            env.actorsInWorld.length = 0;
+
+            const redAlertAct = {
+                GetName: () => "GAA_RedAlert_0",
+                GetClass: () => ({ GetName: () => "GAAction_WeaponParticle_BlueRedEye_C" }),
+                NiagaraEffect: {
+                    GetName: () => "NS_AttackAlert_Red_01",
+                    GetClass: () => ({ GetName: () => "NiagaraSystem" })
+                }
+            };
+            const redStructTl = {
+                GetName: () => "TL_EnemyRedStruct",
+                Actions: [{
+                    __isStruct: true,
+                    StartTime: 0.40,
+                    Duration: 0.30,
+                    Action: redAlertAct
+                }]
+            };
+            env.actorsInWorld.push({
+                GetName: () => "Boss_Struct_0",
+                GetClass: () => ({ GetName: () => "BP_Monster_Boss_C" }),
+                ActorLocation: { X: 250, Y: 0, Z: 0 },
+                AbilitySystemComponent: {
+                    GetName: () => "BossStructASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 1,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Boss_RedStruct_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Boss_RedStruct_C" }),
+                                Timeline: redStructTl
+                            }]
+                        }]
+                    }
+                }
+            });
+
+            env.setGameTime(20.00);
+            assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 100000), null);
+
+            env.setGameTime(20.42);
+            const t1Res = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 100420);
+            assert.ok(t1Res && t1Res.color === "red");
+
+            const evStart = { __isStruct: true, StartTime: 0.0, Duration: 0.396, Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) } };
+            const evPerf = { __isStruct: true, StartTime: 0.414, Duration: 1.2, Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) } };
+            const evSpecial = { __isStruct: true, StartTime: 0.414, Duration: 1.0, Action: { GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }) } };
+            const structPlayer = {
+                GetName: () => "Player_StructGAS",
+                GetClass: () => ({ GetName: () => "PBZ_Hun_Character_C" }),
+                AbilitySystemComponent: {
+                    GetName: () => "PlayerStructASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 0,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Hun_Struct_SWT_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Hun_Struct_SWT_C" }),
+                                Timeline: { GetName: () => "TL_Struct_SWT", SequenceLength: 2.5, Actions: [evStart, evPerf, evSpecial] }
+                            }]
+                        }]
+                    }
+                }
+            };
+            sw.tick(structPlayer, true, 101000);
+            assert.ok(Math.abs(evStart.Duration - 0.424) < 0.001);
+            assert.ok(Math.abs((evPerf.StartTime + evPerf.Duration) - 2.5) < 0.001);
+            sw.restoreAll();
+            assert.ok(Math.abs(evStart.Duration - 0.396) < 0.001);
+
+            slomo.start(env.worldObj, 0.2, 500, "red", 102000);
+            assert.strictEqual(env.worldSlomos.get("PBZReflexQTE.Slow"), 0.2);
+            slomo.release(env.worldObj, "test-apply-1.0");
+            assert.strictEqual(env.worldSlomos.has("PBZReflexQTE.Slow"), false);
+            assert.strictEqual(env.getGlobalDilation(), 1.0);
+            env.actorsInWorld.length = 0;
+        });
+
+        // 22. GetPlayTimelineTask(), task.CurrentTime, timeline.RoleLayers, NiagaraEffect & JumpTimeline
+        test("22. Scans GetPlayTimelineTask + RoleLayers + NiagaraEffect and supports JumpTimeline", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const cfg = configMod.createDefaults();
+            env.actorsInWorld.length = 0;
+
+            const blueGlow = {
+                __isStruct: true,
+                StartTime: 0.72,
+                Duration: 0.30,
+                Action: {
+                    GetName: () => "GAA_BlueEye_0",
+                    GetClass: () => ({ GetName: () => "GAAction_WeaponParticle_BlueRedEye_C" }),
+                    NiagaraEffect: { GetName: () => "NS_AttackAlert_Blue_01", GetClass: () => ({ GetName: () => "NiagaraSystem" }) }
+                }
+            };
+            const blueBullet = {
+                __isStruct: true,
+                StartTime: 0.80,
+                Duration: 0.15,
+                Action: { GetName: () => "GAA_BlueBullet_0", GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }), DeflectBulletType: 2 }
+            };
+            const task1 = {
+                GetName: () => "Task_Combo_1",
+                GetClass: () => ({ GetName: () => "AbilityTask_PlayTimeline" }),
+                CurrentTime: 0.60,
+                Timeline: { GetName: () => "TL_Combo_1", Actions: [], RoleLayers: [{ Actions: [blueGlow, blueBullet] }] }
+            };
+            const task2 = {
+                GetName: () => "Task_Combo_2_Jump",
+                GetClass: () => ({ GetName: () => "AbilityTask_PlayTimeline" }),
+                CurrentTime: 0.50,
+                Timeline: {
+                    GetName: () => "TL_Combo_2",
+                    Actions: [],
+                    RoleLayers: [{
+                        Actions: [{
+                            __isStruct: true,
+                            StartTime: 0.50,
+                            Duration: 0.15,
+                            Action: { GetName: () => "GAA_RedBullet_Jump", GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }), DeflectBulletType: 3 }
+                        }]
+                    }]
+                }
+            };
+
+            let currentTask = task1;
+            env.actorsInWorld.push({
+                GetName: () => "Boss_Task_0",
+                GetClass: () => ({ GetName: () => "BP_Monster_Boss_C" }),
+                ActorLocation: { X: 250, Y: 0, Z: 0 },
+                AbilitySystemComponent: {
+                    GetName: () => "BossTaskASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 1,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Boss_Combo_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Boss_Combo_C" }),
+                                GetPlayTimelineTask: () => currentTask
+                            }]
+                        }]
+                    }
+                }
+            });
+
+            assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 110000), null);
+            task1.CurrentTime = 0.72;
+            const res1 = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 110120);
+            assert.ok(res1 && res1.color === "blue");
+
+            scanner.notifySlowMoEnded(110200);
+            currentTask = task2;
+            const res2 = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 110600);
+            assert.ok(res2 && res2.color === "red");
+            env.actorsInWorld.length = 0;
+        });
+
+        // 23. Real PBZ asset resolution & AlwaysPerfect keeps stock combat frames at 1x
+        test("23. Defense resolves real PBZ paths, keeps GlobalConfig stock on AlwaysPerfect, & scales _SWT DeflectFrame", () => {
+            const origHooks = globalThis.__PBZReflexTestHooks;
+            const origFind = env.UE.Object.Find;
+            const origObjLoad = env.UE.Object.Load;
+            const origClsLoad = env.UE.Class.Load;
+            const origGetAll = env.UE.GameplayStatics.GetAllObjectsOfClass;
+            const origGeCls = env.UE.GE_PerfectDash_C;
+            const origInputComp = env.playerChar.AbilityInputComponent;
+            const origIaDodge = env.playerChar.IA_Dodge;
+
+            const combatNormal = {
+                GetName: () => "GlobalConfig_Combat_Normal",
+                GetClass: () => ({ GetName: () => "GlobalConfig_Combat_C" }),
+                "Deflect Perfect Window Frames": 8,
+                "Deflect Perfect Window Frames On Break": 4,
+                "Deflect Quickclick Punish Cooldown": 0.4
+            };
+            const dashCdo = {
+                GetName: () => "Default__GE_PerfectDash_C",
+                GetClass: () => ({ GetName: () => "GE_PerfectDash_C" }),
+                DurationMagnitude: { ScalableFloatMagnitude: { Value: 0.25 } }
+            };
+            const iaDodgeAsset = { GetName: () => "IA_Dodge", GetClass: () => ({ GetName: () => "InputAction" }) };
+            const bridgedCalls = [];
+            env.playerChar.AbilityInputComponent = {
+                GetName: () => "AbilityInputComp_Real",
+                GetClass: () => ({ GetName: () => "AbilityInputComponent" }),
+                TryActivateExternalActionAbilityInterruptLowerByTag: (tag, ia, prio) => {
+                    bridgedCalls.push({ tag: tag && tag.TagName, ia, prio });
+                    return true;
+                }
+            };
+            const deflectEv = {
+                __isStruct: true,
+                StartTime: 0.08,
+                Duration: 0.15,
+                Action: { GetName: () => "GAA_DeflectFrame_0", GetClass: () => ({ GetName: () => "GAA_DeflectFrame_C" }) }
+            };
+
+            try {
+                globalThis.__PBZReflexTestHooks = null;
+                delete env.UE.GameplayStatics.GetAllObjectsOfClass;
+                delete env.UE.GE_PerfectDash_C;
+
+                env.UE.Object.Find = (p) => p === "/PBZCombatAsset/Config/GlobalConfig_Combat_Normal.GlobalConfig_Combat_Normal" ? combatNormal : undefined;
+                env.UE.Class.Load = (p) => p === "/PBZDeflectSystem/GameplayEffects/GE_PerfectDash.GE_PerfectDash_C" ? { GetDefaultObject: () => dashCdo } : undefined;
+                env.UE.Object.Load = (p) => p === "/PBZDeflectSystem/Input/IA_Dodge.IA_Dodge" ? iaDodgeAsset : undefined;
+
+                delete env.playerChar.IA_Dodge;
+                env.playerAbilities.length = 0;
+                env.playerAbilities.push({
+                    ActiveCount: 0,
+                    PrimaryInstance: {
+                        GetName: () => "GA_Hun_GuardPoint_C_0",
+                        GetClass: () => ({ GetName: () => "GA_Hun_GuardPoint_C" }),
+                        Timeline: { GetName: () => "TL_Guard", Length: 2.0, Actions: [], RoleLayers: [{ Actions: [deflectEv] }] }
+                    }
+                });
+                env.playerTags.clear();
+                env.looseTags.clear();
+                env.setGameTime(120.0);
+                env.setNearestDodgeFrame(12, { HitGameTime: 120.1, IsHit: false });
+                env.playerTags.add("CharacterState.Stand.Invulnerable.Dodge.Perfect");
+
+                const def = defenseMod.createDefenseManager(null);
+                const cfg = Object.assign(configMod.createDefaults(), {
+                    ParryWindow: "Always",
+                    EvadeWindow: "2",
+                    SpamGuardCd: "Off",
+                    PerfectEvadeAssist: true
+                });
+
+                def.tick(env.playerChar, cfg, false, 120000, env.worldObj);
+
+                assert.strictEqual(combatNormal["Deflect Perfect Window Frames"], 8); // stock when AlwaysPerfect
+                assert.strictEqual(combatNormal["Deflect Quickclick Punish Cooldown"], 0);
+                assert.ok(Math.abs(dashCdo.DurationMagnitude.ScalableFloatMagnitude.Value - 0.5) < 0.001);
+                assert.strictEqual(env.looseTags.has("CharacterState.EditorDebug.Deflect.AlwaysPerfect"), true);
+                assert.ok(Math.abs(deflectEv.Duration - 1.2) < 0.001); // Capped at SWT_DEFLECT_MAX_S (1.2s)
+                assert.strictEqual(bridgedCalls.length, 1);
+
+                def.restoreAll(env.playerChar);
+                assert.strictEqual(combatNormal["Deflect Quickclick Punish Cooldown"], 0.4);
+                assert.ok(Math.abs(dashCdo.DurationMagnitude.ScalableFloatMagnitude.Value - 0.25) < 0.001);
+                assert.ok(Math.abs(deflectEv.Duration - 0.15) < 0.001);
+                assert.strictEqual(env.looseTags.has("CharacterState.EditorDebug.Deflect.AlwaysPerfect"), false);
+            } finally {
+                env.setNearestDodgeFrame(-1, null);
+                globalThis.__PBZReflexTestHooks = origHooks;
+                env.UE.GameplayStatics.GetAllObjectsOfClass = origGetAll;
+                env.UE.GE_PerfectDash_C = origGeCls;
+                env.UE.Class.Load = origClsLoad;
+                env.UE.Object.Find = origFind;
+                env.UE.Object.Load = origObjLoad;
+                if (origInputComp === undefined) delete env.playerChar.AbilityInputComponent;
+                else env.playerChar.AbilityInputComponent = origInputComp;
+                env.playerChar.IA_Dodge = origIaDodge;
+                env.playerAbilities.length = 0;
+                env.playerTags.clear();
+                env.looseTags.clear();
+            }
+        });
+
+        // 24. Strict UE5 UMG struct & ESlateVisibility contract on EdgeFx (red, blue, dark)
+        test("24. EdgeFX uses Anchors/Vector2D/SlateBrush/LinearColor, HitTestInvisible(3), and Collapsed(1)", () => {
+            const overlay = env.getHudOverlay();
+            overlay.children.length = 0;
+            const fx = edgeMod.createEdgeFxController(null);
+
+            for (const colorKey of ["red", "blue", "dark"]) {
+                assert.strictEqual(fx.start(env.worldObj, colorKey, true, 1000), true);
+                fx.tick(1060);
+                const canvas = overlay.children[0].child;
+                assert.strictEqual(canvas.Visibility, env.UE.ESlateVisibility.HitTestInvisible);
+                assert.strictEqual(canvas.children.length, 12);
+                assert.ok(canvas.RenderOpacity > 0.7 && canvas.RenderOpacity <= 1.0);
+                for (let i = 0; i < canvas.children.length; i++) {
+                    const s = canvas.children[i];
+                    assert.ok(s.anchors instanceof env.MockAnchors);
+                    assert.ok(s.alignment instanceof env.MockVector2D);
+                    assert.ok(s.size instanceof env.MockVector2D);
+                    assert.ok(s.child.Brush instanceof env.MockSlateBrush);
+                    assert.strictEqual(s.child.Brush.DrawAs, env.UE.ESlateBrushDrawType.Box);
+                    assert.ok(s.child.ColorAndOpacity instanceof env.MockLinearColor);
+                    const pal = edgeMod.COLOR_PALETTE[colorKey];
+                    assert.ok(Math.abs(s.child.ColorAndOpacity.R - pal.rgb[0]) < 0.001);
+                    assert.ok(Math.abs(s.child.ColorAndOpacity.G - pal.rgb[1]) < 0.001);
+                    assert.ok(Math.abs(s.child.ColorAndOpacity.B - pal.rgb[2]) < 0.001);
+                }
+            }
+
+            assert.strictEqual(overlay.children.length, 1);
+            fx.cancel(true);
+            assert.strictEqual(overlay.children[0].child.Visibility, env.UE.ESlateVisibility.Collapsed);
+            fx.destroyOverlay();
+        });
+
+        // 25. Scanner passes genuine UE.GameplayTag into HasMatchingGameplayTag
+        test("25. Scanner passes UE.GameplayTag struct when checking ally tags", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const tagChecked = [];
+            const strictAlly = {
+                GetName: () => "UnknownActor_0",
+                GetClass: () => ({ GetName: () => "BP_UnknownRole_C" }),
+                HasMatchingGameplayTag: (tag) => {
+                    if (!(tag instanceof env.MockGameplayTag)) throw new TypeError("Requires UE.GameplayTag");
+                    tagChecked.push(tag.TagName);
+                    return tag.TagName === "Character.Camp.Ally";
+                }
+            };
+            assert.strictEqual(scanner.isFriendlyNpc(strictAlly, env.playerChar), true);
+            assert.ok(tagChecked.includes("Character.Camp.Ally"));
+        });
+
+        // 26. SwitchCounterInvuln handles RoleLayers + invariants
+        test("26. SwitchCounterInvuln repairs GAA_DodgeInvulnerable_C nested inside tl.RoleLayers", () => {
+            const sw = switchMod.createSwitchInvulnManager(null);
+            const startupInvuln = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.0, Duration: 0.400 };
+            const performInvuln = { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }), StartTime: 0.420, Duration: 1.100 };
+            const specialPerform = { GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }), StartTime: 0.420, Duration: 1.100 };
+
+            const tlRoleLayersOnly = {
+                GetName: () => "TL_BaiYing_SWT",
+                SequenceLength: 2.850,
+                Actions: [],
+                RoleLayers: [{
+                    Actions: [
+                        { __isStruct: true, Action: startupInvuln },
+                        { __isStruct: true, Action: performInvuln },
+                        { __isStruct: true, Action: specialPerform }
+                    ]
+                }]
+            };
+
+            env.playerAbilities.length = 0;
+            env.playerAbilities.push({
+                ActiveCount: 0,
+                PrimaryInstance: {
+                    GetName: () => "GA_Hun_BaiYing_SWT_C_0",
+                    GetClass: () => ({ GetName: () => "GA_Hun_BaiYing_SWT_C" }),
+                    Timeline: tlRoleLayersOnly
+                }
+            });
+
+            sw.tick(env.playerChar, true, 130000);
+            assert.ok(Math.abs(startupInvuln.Duration - 0.430) < 0.001);
+            assert.ok(Math.abs(specialPerform.Duration - 1.100) < 0.001);
+            assert.ok(Math.abs((performInvuln.StartTime + performInvuln.Duration) - 2.850) < 0.001);
+            sw.restoreAll();
+            env.playerAbilities.length = 0;
+        });
+
+        // 27. End-to-end runtime integration: trigger activates EdgeFx, early-exit resolves + collapses
+        test("27. Main runtime shows EdgeFx on slow-mo and runs resolve fade-out on early exit", () => {
+            const overlay = env.getHudOverlay();
+            overlay.children.length = 0;
+            const rt = mainMod.createRuntime();
+            const mods = rt.getModules();
+            rt.start();
+
+            env.actorsInWorld.length = 0;
+            const tl = {
+                CurrentTime: 0.98,
+                Actions: [{
+                    GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }),
+                    GetName: () => "Bullet",
+                    StartTime: 1.00,
+                    Duration: 0.1,
+                    DeflectBulletType: 4
+                }]
+            };
+            env.actorsInWorld.push({
+                GetName: () => "Boss_EdgeCheck",
+                GetClass: () => ({ GetName: () => "BP_Enemy_C" }),
+                ActorLocation: { X: 250, Y: 0, Z: 0 },
+                TeamId: 2,
+                GetAbilitySystemComponent: () => ({
+                    GetName: () => "ASC",
+                    GetClass: () => ({ GetName: () => "ASC" }),
+                    GetActivatableAbilities: () => [{
+                        ActiveCount: 1,
+                        PrimaryInstance: { GetName: () => "GA_Dark", GetClass: () => ({ GetName: () => "GA_Dark" }), Timeline: tl }
+                    }]
+                })
+            });
+
+            env.setGameTime(30.0);
+            rt.step();
+            env.downKeys.clear();
+            rt.step();
+
+            assert.strictEqual(mods.slomo.isActive(), true);
+            assert.strictEqual(mods.edgeFx.isVisible(), true);
+            assert.strictEqual(mods.edgeFx.getCurrentColor(), "dark");
+            assert.strictEqual(mods.edgeFx.getMode(), "active");
+            const canvas = overlay.children[0].child;
+            assert.strictEqual(canvas.Visibility, env.UE.ESlateVisibility.HitTestInvisible);
+
+            env.downKeys.add("RightMouseButton");
+            rt.step();
+            assert.strictEqual(mods.slomo.isActive(), false);
+            assert.strictEqual(mods.edgeFx.getMode(), "resolve");
+
+            mods.edgeFx.tick(Date.now() + 250);
+            assert.strictEqual(mods.edgeFx.isVisible(), false);
+            assert.strictEqual(canvas.Visibility, env.UE.ESlateVisibility.Collapsed);
+
+            env.downKeys.clear();
+            env.actorsInWorld.length = 0;
+            rt.stop();
+        });
+
+        // 28. GATING: EdgeFx Obsidian Dark palette + Resolve 180ms + Cancel 100ms + Hot-Reload stale cleanup
+        test("28. [Gating] EdgeFx obsidian dark RGB, Resolve/Cancel animations, and stale global canvas cleanup", () => {
+            const overlay = env.getHudOverlay();
+            overlay.children.length = 0;
+
+            const fakeStale = { RemoveFromParentCalled: false, RemoveFromParent() { this.RemoveFromParentCalled = true; } };
+            globalThis.__PBZReflexQTEEdgeCanvas = fakeStale;
+
+            const fx = edgeMod.createEdgeFxController(null);
+            assert.strictEqual(fx.start(env.worldObj, "dark", true, 5000), true);
+            assert.strictEqual(fakeStale.RemoveFromParentCalled, true);
+
+            const canvas = overlay.children[0].child;
+            const darkColor = canvas.children[0].child.ColorAndOpacity;
+            assert.ok(darkColor.R <= 0.02 && darkColor.G <= 0.02 && darkColor.B <= 0.03);
+            assert.ok(Math.abs(darkColor.A - 0.92) < 0.001);
+
+            fx.tick(5060);
+            assert.ok(canvas.RenderOpacity >= 0.68 && canvas.RenderOpacity <= 1.0);
+
+            // Resolve fades out over 180ms
+            fx.resolve(env.worldObj, "dark", true, 5100);
+            assert.strictEqual(fx.getMode(), "resolve");
+            fx.tick(5190);
+            assert.ok(Math.abs(canvas.RenderOpacity - 0.5) < 0.05);
+            fx.tick(5280);
+            assert.strictEqual(fx.isVisible(), false);
+            assert.strictEqual(canvas.Visibility, env.UE.ESlateVisibility.Collapsed);
+
+            // Timeout cancel fades out over 100ms
+            fx.start(env.worldObj, "red", true, 6000);
+            fx.cancel(false, 6050);
+            assert.strictEqual(fx.getMode(), "fade");
+            fx.tick(6100);
+            assert.ok(Math.abs(canvas.RenderOpacity - 0.5) < 0.05);
+            fx.tick(6150);
+            assert.strictEqual(fx.isVisible(), false);
+            fx.destroyOverlay();
+        });
+
+        // 29. GATING: Value-copy TArray Set() write-back for both switch_invuln & defense
+        test("29. [Gating] Value-copy TArray requires list.Set(i, copy) for switch_invuln & defense", () => {
+            const sw = switchMod.createSwitchInvulnManager(null);
+            const def = defenseMod.createDefenseManager(null);
+
+            const copyTArray = new MockValueTArray([
+                {
+                    StartTime: 0.0,
+                    Duration: 0.396,
+                    Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) }
+                },
+                {
+                    StartTime: 0.414,
+                    Duration: 1.000,
+                    Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) }
+                },
+                {
+                    StartTime: 0.414,
+                    Duration: 1.000,
+                    Action: { GetClass: () => ({ GetName: () => "LGAAction_GameplayTags" }) }
+                },
+                {
+                    StartTime: 0.414,
+                    Duration: 0.500,
+                    Action: { GetClass: () => ({ GetName: () => "GAA_InSpecialPerform_C" }) }
+                },
+                {
+                    StartTime: 0.0,
+                    Duration: 5.000,
+                    Action: { GetClass: () => ({ GetName: () => "LGAAction_PlayMontage" }) }
+                },
+                {
+                    StartTime: 0.10,
+                    Duration: 0.20,
+                    Action: { GetClass: () => ({ GetName: () => "GAA_DeflectFrame_C" }) }
+                }
+            ]);
+
+            const tl = {
+                GetName: () => "Main_Switch",
+                Length: 5.0,
+                Actions: [],
+                RoleLayers: [{ Actions: copyTArray }]
+            };
+            const ab = {
+                GetName: () => "GA_Weapon_SwitchWeapon_C_0",
+                GetClass: () => ({ GetName: () => "GA_Weapon_SwitchWeapon_C", GetPathName: () => "/Game/GA_Weapon_SwitchWeapon_C" }),
+                GetTimelineByName: (nm) => nm === "Main_Switch" ? tl : null
+            };
+
+            env.playerAbilities.length = 0;
+            env.playerAbilities.push({ ActiveCount: 0, PrimaryInstance: ab });
+
+            sw.tick(env.playerChar, true, 140000);
+            def.tick(env.playerChar, configMod.createDefaults(), false, 140000, env.worldObj);
+
+            // Micro-gap sealed with +0.01s overlap via Set()
+            assert.ok(Math.abs(copyTArray._raw(0).Duration - 0.424) < 0.001);
+            // SpecialPerform invuln & tag capped at 4.0s (4.0 - 0.414 = 3.586s) even when montage=5.0s!
+            assert.ok(Math.abs((copyTArray._raw(1).StartTime + copyTArray._raw(1).Duration) - 4.0) < 0.001);
+            assert.ok(Math.abs((copyTArray._raw(2).StartTime + copyTArray._raw(2).Duration) - 4.0) < 0.001);
+            // GAA_DeflectFrame_C scaled 0.20 * 2 = 0.40 via Set()
+            assert.ok(Math.abs(copyTArray._raw(5).Duration - 0.40) < 0.001);
+
+            sw.restoreAll();
+            def.restoreAll(env.playerChar);
+            assert.ok(Math.abs(copyTArray._raw(0).Duration - 0.396) < 0.001);
+            assert.ok(Math.abs(copyTArray._raw(1).Duration - 1.000) < 0.001);
+            assert.ok(Math.abs(copyTArray._raw(5).Duration - 0.200) < 0.001);
+            env.playerAbilities.length = 0;
+        });
+
+        // 30. GATING: Color-specific Red vs Blue vs Dark key & GAS isolation + GasProbe + _SWT hook
+        test("30. [Gating] Color-specific key & GAS matching, AnyInput extras, GasProbe & _SWT callback", () => {
+            const probeLogs = [];
+            const qteExit = exitMod.createEarlyExitMonitor({ event: (t, m) => probeLogs.push(t + ":" + m) });
+            const cfg = Object.assign(configMod.createDefaults(), { GasProbe: true });
+
+            // Red ignores parry key (RightMouseButton) and parry GAS, triggers on dodge key (SpaceBar)
+            env.downKeys.clear();
+            env.playerAbilities.length = 0;
+            qteExit.captureBaseline(env.pc, env.playerChar, "Smart", "red");
+            env.downKeys.add("RightMouseButton");
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "red"), null);
+            env.playerAbilities.push({ ActiveCount: 1, PrimaryInstance: { GetName: () => "GA_Parry_C_0", GetClass: () => ({ GetName: () => "GA_Parry_C" }) } });
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "red"), null);
+            env.downKeys.add("SpaceBar");
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "red"), "input:SpaceBar");
+            assert.ok(probeLogs.some((l) => l.startsWith("GAS_PROBE:Ability=GA_Parry_C")));
+
+            // Blue ignores dodge key (SpaceBar) and dodge GAS, triggers on parry GAS + invokes _SWT callback
+            env.downKeys.clear();
+            env.playerAbilities.length = 0;
+            qteExit.captureBaseline(env.pc, env.playerChar, "Smart", "blue");
+            env.downKeys.add("SpaceBar");
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "blue"), null);
+            env.playerAbilities.push({ ActiveCount: 1, PrimaryInstance: { GetName: () => "GA_DodgeRoll_C_0", GetClass: () => ({ GetName: () => "GA_DodgeRoll_C" }) } });
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "blue"), null);
+
+            let swtSeen = "";
+            env.playerAbilities.push({ ActiveCount: 1, PrimaryInstance: { GetName: () => "GA_White_SWT_C_0", GetClass: () => ({ GetName: () => "GA_White_SWT_C" }) } });
+            const blueTrig = qteExit.checkReleaseTrigger(env.pc, env.playerChar, cfg, "blue", (nm) => { swtSeen = nm; });
+            assert.strictEqual(swtSeen, "GA_White_SWT_C");
+            assert.ok(blueTrig && blueTrig.includes("GA_White_SWT_C"));
+
+            // AnyInput accepts Q
+            env.downKeys.clear();
+            env.playerAbilities.length = 0;
+            qteExit.captureBaseline(env.pc, env.playerChar, "AnyInput", "blue");
+            env.downKeys.add("Q");
+            assert.strictEqual(qteExit.checkReleaseTrigger(env.pc, env.playerChar, Object.assign({}, cfg, { ReleasePolicy: "AnyInput" }), "blue"), "input:Q");
+            env.downKeys.clear();
+            env.playerAbilities.length = 0;
+        });
+
+        // 31. GATING: WaitGameplayEventToActor + DeflectComponent frame handle dedup & reset
+        test("31. [Gating] WaitGameplayEventToActor + DeflectComponent deduplicates handles & resets on -1", () => {
+            const def = defenseMod.createDefenseManager(null);
+            env.waitEventListeners.length = 0;
+            env.triggeredExternal.length = 0;
+            env.playerTags.clear();
+            env.setGameTime(50.0);
+
+            const cfg = Object.assign(configMod.createDefaults(), { EvadeWindow: "2", PerfectEvadeAssist: true });
+            def.tick(env.playerChar, cfg, false, 150000, env.worldObj);
+            assert.strictEqual(env.waitEventListeners.length, 1);
+            assert.strictEqual(env.waitEventListeners[0].tag, "GameplayEvent.Ability.Action.Deflect.Frame.Dodge.Defender");
+            assert.strictEqual(env.waitEventListeners[0].activated, true);
+
+            // Simulate event arrival + valid frame handle #3 while PerfectDash active
+            env.waitEventListeners[0]._emit();
+            env.playerTags.add("CharacterState.Stand.Invulnerable.Dodge.Perfect");
+            env.setNearestDodgeFrame(3, { HitGameTime: 50.05, IsHit: false });
+
+            def.tick(env.playerChar, cfg, false, 150160, env.worldObj);
+            assert.strictEqual(env.triggeredExternal.length, 1);
+
+            // Same handle #3 does NOT re-trigger even past debounce
+            def.tick(env.playerChar, cfg, false, 150400, env.worldObj);
+            assert.strictEqual(env.triggeredExternal.length, 1);
+
+            // Handle -1 resets frameTried so next handle #3 can trigger
+            env.setNearestDodgeFrame(-1, null);
+            def.tick(env.playerChar, cfg, false, 150600, env.worldObj);
+            env.setNearestDodgeFrame(3, { HitGameTime: 50.25, IsHit: false });
+            def.tick(env.playerChar, cfg, false, 150800, env.worldObj);
+            assert.strictEqual(env.triggeredExternal.length, 2);
+
+            def.restoreAll(env.playerChar);
+            env.setNearestDodgeFrame(-1, null);
+            env.playerTags.clear();
+        });
+
+        // 32. GATING: GE_PerfectDeflect + pbz.ForcePerfectDeflect CVar + SGameAIFunctionLibrary cap
+        test("32. [Gating] Defense uses GE_PerfectDeflect, honors ForcePerfectDeflect CVar & caps Dodge at 1.0s", () => {
+            const origClsLoad = env.UE.Class.Load;
+            const origHooks = globalThis.__PBZReflexTestHooks;
+            const geCls = { _path: "/Game/PBZContent/UI/Help/GE_PerfectDeflect.GE_PerfectDeflect_C" };
+
+            try {
+                env.UE.Class.Load = (p) => p === geCls._path ? geCls : undefined;
+                env.playerTags.clear();
+                env.appliedGEs.clear();
+                env.setForcePerfectCvar(1);
+                env.perfectDashCdo.DurationMagnitude.ScalableFloatMagnitude.Value = 0.25;
+
+                const def = defenseMod.createDefenseManager(null);
+                const cfg = Object.assign(configMod.createDefaults(), { ParryWindow: "Always", EvadeWindow: "Always" });
+
+                def.tick(env.playerChar, cfg, false, 160000, env.worldObj);
+                assert.strictEqual(env.appliedGEs.has(geCls._path), true);
+                // Always evade capped cleanly at 1.0s
+                assert.ok(Math.abs(env.perfectDashCdo.DurationMagnitude.ScalableFloatMagnitude.Value - 1.0) < 0.001);
+
+                // While CVar is 1, restore/downgrade must NOT strip game's active CVar deflect GE
+                def.tick(env.playerChar, Object.assign({}, cfg, { ParryWindow: "2" }), false, 160500, env.worldObj);
+                assert.strictEqual(env.appliedGEs.has(geCls._path), true);
+
+                // When CVar is 0, downgrading cleanly removes GE_PerfectDeflect
+                env.setForcePerfectCvar(0);
+                def.tick(env.playerChar, cfg, false, 161000, env.worldObj);
+                def.tick(env.playerChar, Object.assign({}, cfg, { ParryWindow: "2" }), false, 161500, env.worldObj);
+                assert.strictEqual(env.appliedGEs.has(geCls._path), false);
+                def.restoreAll(env.playerChar);
+            } finally {
+                env.setForcePerfectCvar(0);
+                env.UE.Class.Load = origClsLoad;
+                globalThis.__PBZReflexTestHooks = origHooks;
+                env.playerTags.clear();
+                env.appliedGEs.clear();
+            }
+        });
+
+        // 33. GATING: SlomoWorldSubsystem RuntimeSlomoData guard, SLOW_MARK & clearLeftoverSlow
+        test("33. [Gating] Slomo guards sticky SlomoData, marks fallback dilation & clears leftover slow", () => {
+            const slomo = slomoMod.createSlomoController(null);
+
+            // Sticky RuntimeSlomoData cleanup via maintainGuard
+            env.setStickySubKey(true);
+            slomo.start(env.worldObj, 0.2, 500, "blue", 170000);
+            slomo.release(env.worldObj, "sticky-test");
+            assert.strictEqual(env.worldSlomos.has("PBZReflexQTE.Slow"), true);
+            env.setStickySubKey(false);
+            slomo.maintainGuard(env.worldObj, Date.now() + 50);
+            assert.strictEqual(env.worldSlomos.has("PBZReflexQTE.Slow"), false);
+
+            // clearLeftoverSlow clears marked GlobalTimeDilation from a prior crashed session
+            env.setGlobalDilation(0.2 + slomo.SLOW_MARK);
+            assert.strictEqual(slomo.clearLeftoverSlow(env.worldObj), true);
+            assert.strictEqual(env.getGlobalDilation(), 1.0);
+        });
+
+        // 34. GATING: CoveredByStandard dedup, narrow trigger window, and combo chain during active slow-mo
+        test("34. [Gating] Scanner suppresses duplicate std+bullet, rejects stale window & chains active slow-mo", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const cfg = configMod.createDefaults();
+            env.actorsInWorld.length = 0;
+
+            const comboTl = {
+                CurrentTime: 0.75,
+                Actions: [
+                    {
+                        GetClass: () => ({ GetName: () => "WeaponParticle_BlueRedEye" }),
+                        NiagaraEffect: { GetName: () => "NS_AttackAlert_Blue_01" },
+                        StartTime: 0.50,
+                        Duration: 0.20
+                    },
+                    {
+                        GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }),
+                        StartTime: 0.70,
+                        Duration: 0.15,
+                        DeflectBulletType: 2 // Covered by std blue alert at 0.50, AND stale (>0.15s past 0.55 trigger)
+                    },
+                    {
+                        GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }),
+                        StartTime: 1.00,
+                        Duration: 0.15,
+                        DeflectBulletType: 4 // Dark attack at 1.00 -> triggerAt 0.97
+                    }
+                ]
+            };
+
+            env.actorsInWorld.push({
+                GetName: () => "Boss_Combo",
+                GetClass: () => ({ GetName: () => "BP_Boss_C" }),
+                ActorLocation: { X: 250, Y: 0, Z: 0 },
+                TeamId: 2,
+                GetAbilitySystemComponent: () => ({
+                    GetName: () => "ASC",
+                    GetClass: () => ({ GetName: () => "ASC" }),
+                    GetActivatableAbilities: () => [{
+                        ActiveCount: 1,
+                        PrimaryInstance: { GetName: () => "GA_Combo", GetClass: () => ({ GetName: () => "GA_Combo" }), Timeline: comboTl }
+                    }]
+                })
+            });
+
+            // At 0.75s, bullet type 2 (start 0.70, trigger 0.55) is already > 0.15s late and skipped cleanly!
+            assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 180000, false), null);
+
+            // Advance to 0.98s while simulating active slow-mo cooldown block bypassed by allowDuringActive=true
+            scanner.notifySlowMoEnded(180050);
+            comboTl.CurrentTime = 0.98;
+            assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 180100, false), null);
+            const chained = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 180100, true);
+            assert.ok(chained && chained.color === "dark");
+            env.actorsInWorld.length = 0;
+        });
+
+        // 35. GATING: Comprehensive hostility checks (GetTeamAttitudeTowards, IsFriendly, Tags, BP_NPC_)
+        test("35. [Gating] Hostility evaluator honors GetTeamAttitudeTowards, IsFriendly, Tags & BP_NPC_", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            assert.strictEqual(scanner.isFriendlyNpc({ GetClass: () => ({ GetName: () => "X" }), GetTeamAttitudeTowards: () => 1 }, env.playerChar), true);
+            assert.strictEqual(scanner.isFriendlyNpc({ GetClass: () => ({ GetName: () => "X" }), GetTeamAttitudeTowards: () => 2 }, env.playerChar), false);
+            assert.strictEqual(scanner.isFriendlyNpc({ GetClass: () => ({ GetName: () => "X" }), IsFriendly: () => true }, env.playerChar), true);
+            assert.strictEqual(scanner.isFriendlyNpc({ GetClass: () => ({ GetName: () => "X" }), Tags: ["PartnerHelper"] }, env.playerChar), true);
+            assert.strictEqual(scanner.isFriendlyNpc({ GetClass: () => ({ GetName: () => "BP_NPC_Villager_C" }) }, env.playerChar), true);
+        });
+
+        // 36. GATING: Pause & Player Respawn lifecycle recovery
+        test("36. [Gating] Pause cancels slow-mo/EdgeFx immediately & player respawn rebuilds listeners", () => {
+            const overlay = env.getHudOverlay();
+            overlay.children.length = 0;
+            const rt = mainMod.createRuntime();
+            const mods = rt.getModules();
+            rt.start();
+
+            env.actorsInWorld.length = 0;
+            const tl = {
+                CurrentTime: 0.98,
+                Actions: [{ GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }), StartTime: 1.00, Duration: 0.1, DeflectBulletType: 4 }]
+            };
+            env.actorsInWorld.push({
+                GetName: () => "Enemy_Pause",
+                GetClass: () => ({ GetName: () => "BP_Enemy_C" }),
+                ActorLocation: { X: 250, Y: 0, Z: 0 },
+                TeamId: 2,
+                GetAbilitySystemComponent: () => ({
+                    GetName: () => "ASC",
+                    GetClass: () => ({ GetName: () => "ASC" }),
+                    GetActivatableAbilities: () => [{
+                        ActiveCount: 1,
+                        PrimaryInstance: { GetName: () => "GA_P", GetClass: () => ({ GetName: () => "GA_P" }), Timeline: tl }
+                    }]
+                })
+            });
+
+            env.setGameTime(40.0);
+            rt.step();
+            rt.step();
+            assert.strictEqual(mods.slomo.isActive(), true);
+            assert.strictEqual(mods.edgeFx.isVisible(), true);
+
+            // Pause cancels slow-mo + collapses EdgeFx immediately
+            env.setGamePaused(true);
+            rt.step();
+            assert.strictEqual(mods.slomo.isActive(), false);
+            assert.strictEqual(mods.edgeFx.isVisible(), false);
+            env.setGamePaused(false);
+
+            // Simulate player pawn rebuild (new Name/Path)
+            const origNameFn = env.playerChar.GetName;
+            env.playerChar.GetName = () => "PBZCharacter_Player_Respawned";
+            rt.step();
+            assert.strictEqual(env.combatConfig["Deflect Perfect Window Frames"], 20);
+            env.playerChar.GetName = origNameFn;
+
+            env.actorsInWorld.length = 0;
+            rt.stop();
+        });
+
+        // 37. GATING: Menu check(values) & 0.15x/0.9x options
+        test("37. [Gating] Menu supports 0.15x/0.9x rates and check() warns when all slow rates are Off", () => {
+            const desc = menuMod.buildMenuDescriptor(() => {});
+            const redSetting = desc.settings.find((s) => s.key === "RedRate");
+            const optVals = redSetting.options.map((o) => o.value);
+            assert.ok(optVals.includes("0.15") && optVals.includes("0.9"));
+
+            const activeWarn = desc.check({ RedRate: "0.2", BlueRate: "Off", DarkRate: "Off", AssistScope: "SlowMoOnly" });
+            assert.deepStrictEqual(activeWarn, {});
+
+            const allOffWarn = desc.check({ RedRate: "Off", BlueRate: "Off", DarkRate: "Off", AssistScope: "SlowMoOnly" });
+            assert.ok(allOffWarn.MinSlowMs && allOffWarn.EdgeGlow && allOffWarn.AssistScope);
+        });
+
+        // 38. GATING: Save-load / world-change / respawn / GC'd restoreAll NEVER touches freed TArrays
+        test("38. [Gating] Save-load, world-changed, respawn & GC restoreAll never touch freed TArrays", () => {
+            const rt = mainMod.createRuntime();
+            const mods = rt.getModules();
+            rt.start();
+
+            const freedInvulnArr = new MockValueTArray([
+                { StartTime: 0.0, Duration: 0.396, Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) } },
+                { StartTime: 0.414, Duration: 0.500, Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) } },
+                { StartTime: 0.10, Duration: 0.20, Action: { GetClass: () => ({ GetName: () => "GAA_DeflectFrame_C" }) } }
+            ]);
+            const oldTl = {
+                GetName: () => "Main_OldWorld",
+                Length: 2.0,
+                Actions: freedInvulnArr,
+                __invalid: false
+            };
+
+            env.playerAbilities.length = 0;
+            env.playerAbilities.push({
+                ActiveCount: 0,
+                PrimaryInstance: {
+                    GetName: () => "GA_Hun_Old_SWT_C_0",
+                    GetClass: () => ({ GetName: () => "GA_Hun_Old_SWT_C" }),
+                    Timeline: oldTl
+                }
+            });
+
+            env.setGameTime(50.0);
+            rt.step(); // world-changed init
+            rt.step(); // runs defense & switch_invuln against oldTl
+            assert.ok(Math.abs(freedInvulnArr._raw(0).Duration - 0.424) < 0.001);
+            assert.ok(Math.abs(freedInvulnArr._raw(2).Duration - 0.400) < 0.001);
+
+            // Simulate UE5 save-load / world teardown freeing oldTl and its C++ TArray
+            oldTl.__invalid = true;
+            freedInvulnArr._freed = true;
+            env.playerAbilities.length = 0;
+
+            // 1) clock-rollback (same-map save reload)
+            env.setGameTime(1.0);
+            rt.step();
+
+            // 2) respawn (player rebuilt on same world)
+            const origNameFn = env.playerChar.GetName;
+            env.playerChar.GetName = () => "PBZCharacter_Player_Reloaded";
+            rt.step();
+            env.playerChar.GetName = origNameFn;
+
+            // 3) explicit world-changed transition
+            const world2 = {
+                GetName: () => "Arena_2",
+                GetClass: () => ({ GetName: () => "World" }),
+                GetTimeSeconds: () => 5.0,
+                GetSubsystem: () => env.UE.GameplayStatics.GetWorldSubsystem()
+            };
+            env.setWorld(world2);
+            rt.step();
+
+            // 4) direct restoreAll after GC invalidation
+            freedInvulnArr._freed = false;
+            oldTl.__invalid = false;
+            mods.switchInvuln.processTimeline({ key: "GC::tl", tlPath: "GC::tl", tl: oldTl, ability: {} }, true);
+            mods.defense.tick(env.playerChar, configMod.createDefaults(), false, Date.now() + 1000, world2);
+            oldTl.__invalid = true;
+            freedInvulnArr._freed = true;
+            mods.switchInvuln.restoreAll();
+            mods.defense.restoreAll(env.playerChar);
+
+            env.setWorld(env.worldObj);
+            rt.stop();
+        });
+
+        // 39. GATING: switch_invuln reads back fresh TArray.Get(i) duration after Set()
+        test("39. [Gating] switch_invuln logs persisted TArray read-back (0.396s -> 0.424s, never stale)", () => {
+            const logsOut = [];
+            const sw = switchMod.createSwitchInvulnManager({
+                event: (tag, msg) => logsOut.push("[" + tag + "] " + msg)
+            });
+            const tArr = new MockValueTArray([
+                { StartTime: 0.0, Duration: 0.396, Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) } },
+                { StartTime: 0.414, Duration: 0.500, Action: { GetClass: () => ({ GetName: () => "GAA_DodgeInvulnerable_C" }) } }
+            ]);
+            const tl = { GetName: () => "Main_ReadBack", Length: 2.0, Actions: tArr };
+            sw.processTimeline({ key: "GA_RB_SWT_C::Main", tlPath: "GA_RB_SWT_C::Main", tl, ability: {} }, true);
+
+            const gapLog = logsOut.find((l) => l.includes("GapBridge"));
+            assert.ok(gapLog, "Expected GapBridge log entry");
+            assert.ok(gapLog.includes("0.396s -> 0.424s"), "Expected fresh read-back in log, got: " + gapLog);
+            sw.restoreAll();
         });
 
         for (const line of results) console.log(line);

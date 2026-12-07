@@ -9,7 +9,7 @@
 const { CONFIG_FILENAME, RATE_CHOICES, RELEASE_POLICIES, SCOPE_CHOICES, WINDOW_CHOICES, SPAM_CD_CHOICES } = require("./config");
 
 const MOD_ID = "PBZReflexQTE";
-const MOD_VERSION = "1.0.2";
+const MOD_VERSION = "1.0.3";
 
 function t(zhHans, zhHant, en) {
     return {
@@ -75,39 +75,39 @@ function buildMenuDescriptor(onValuesUpdated) {
                 key: "RedRate",
                 type: "choice",
                 options: rateOptions,
-                default: "0.5",
+                default: "0.2",
                 apply: "now",
                 label: t("红光攻击时缓倍率", "紅光攻擊時緩倍率", "Red Alert Time Scale"),
                 help: t(
-                    "敌人施放红光招式时的时间流速比例，数值越小动作越慢。",
-                    "敵人施放紅光招式時的時間流速比例，數值越小動作越慢。",
-                    "Global time dilation factor during red danger attacks. Lower values slow combat further."
+                    "敌人施放红光招式时的时间流速比例，数值越小动作越慢（推荐 0.2x）。",
+                    "敵人施放紅光招式時的時間流速比例，數值越小動作越慢（推薦 0.2x）。",
+                    "Global time dilation factor during red danger attacks (0.2x recommended). Lower values slow combat further."
                 )
             },
             {
                 key: "BlueRate",
                 type: "choice",
                 options: rateOptions,
-                default: "0.5",
+                default: "0.2",
                 apply: "now",
                 label: t("蓝光攻击时缓倍率", "藍光攻擊時緩倍率", "Blue Alert Time Scale"),
                 help: t(
-                    "敌人施放蓝光招式时的时间流速比例，设为禁用则不干涉蓝光。",
-                    "敵人施放藍光招式時的時間流速比例，設為停用則不干涉藍光。",
-                    "Global time dilation factor during blue danger attacks."
+                    "敌人施放蓝光招式时的时间流速比例（推荐 0.2x），设为禁用则不干涉蓝光。",
+                    "敵人施放藍光招式時的時間流速比例（推薦 0.2x），設為停用則不干涉藍光。",
+                    "Global time dilation factor during blue danger attacks (0.2x recommended)."
                 )
             },
             {
                 key: "DarkRate",
                 type: "choice",
                 options: rateOptions,
-                default: "0.5",
+                default: "0.25",
                 apply: "now",
                 label: t("黑光攻击时缓倍率", "黑光攻擊時緩倍率", "Dark Alert Time Scale"),
                 help: t(
-                    "敌人施放黑光（杀招）时的时间流速比例。",
-                    "敵人施放黑光（殺招）時的時間流速比例。",
-                    "Global time dilation factor during black/dark finisher attacks."
+                    "敌人施放黑光（杀招）时的时间流速比例（推荐 0.25x）。",
+                    "敵人施放黑光（殺招）時的時間流速比例（推薦 0.25x）。",
+                    "Global time dilation factor during black/dark finisher attacks (0.25x recommended)."
                 )
             },
             {
@@ -164,14 +164,14 @@ function buildMenuDescriptor(onValuesUpdated) {
                 min: 100,
                 max: 2000,
                 step: 50,
-                default: 750,
+                default: 100,
                 suffix: "ms",
                 apply: "now",
                 label: t("保底时缓持续时长", "保底時緩持續時長", "Minimum Slow-Mo Duration"),
                 help: t(
-                    "单次触发至少维持的现实时间（毫秒），实际时长还会自动延伸到覆盖命中判定。",
-                    "單次觸發至少維持的現實時間（毫秒），實際時長還會自動延伸到覆蓋命中判定。",
-                    "Minimum real-time duration in milliseconds before auto-release."
+                    "单次触发至少维持的现实时间（毫秒），默认 100ms，判定一过即利落收尾。",
+                    "單次觸發至少維持的現實時間（毫秒），預設 100ms，判定一過即利落收尾。",
+                    "Minimum real-time duration in milliseconds before auto-release (default 100ms)."
                 )
             },
             {
@@ -185,9 +185,9 @@ function buildMenuDescriptor(onValuesUpdated) {
                 apply: "now",
                 label: t("红/蓝光判定提前量", "紅/藍光判定提前量", "Red/Blue Lead Time"),
                 help: t(
-                    "在红光或蓝光命中判定前多少毫秒（游戏时间）开启时缓。建议 120-180ms。",
-                    "在紅光或藍光命中判定前多少毫秒（遊戲時間）開啟時緩。建議 120-180ms。",
-                    "Game-time milliseconds before red/blue impact to start slow-motion."
+                    "在红光或蓝光命中判定前多少毫秒（游戏时间）开启时缓。默认 150ms。",
+                    "在紅光或藍光命中判定前多少毫秒（遊戲時間）開啟時緩。預設 150ms。",
+                    "Game-time milliseconds before red/blue impact to start slow-motion (default 150ms)."
                 )
             },
             {
@@ -201,9 +201,9 @@ function buildMenuDescriptor(onValuesUpdated) {
                 apply: "now",
                 label: t("黑光独立提前量", "黑光獨立提前量", "Dark Attack Lead Time"),
                 help: t(
-                    "专门控制黑光的时缓起手时刻。保持较低数值（如 30ms）可避免快反应切换武器时切武无敌窗提前过期。",
-                    "專門控制黑光的時緩起手時刻。保持較低數值（如 30ms）可避免快反應切換武器時切武無敵窗提前過期。",
-                    "Dedicated lead time for black attacks. Keeping this low (~30ms) prevents early weapon-switch counters from expiring before slow Boss swings."
+                    "专门控制黑光的时缓起手时刻（默认 30ms），在接近命中前一刻触发，兼顾切武起手无敌窗精准接住慢刀。",
+                    "專門控制黑光的時緩起手時刻（預設 30ms），在接近命中前一刻觸發，兼顧切武起手無敵窗精準接住慢刀。",
+                    "Dedicated lead time before black attack impact (default 30ms) so weapon-switch counter windows catch delayed swings reliably."
                 )
             },
 
@@ -253,9 +253,21 @@ function buildMenuDescriptor(onValuesUpdated) {
                 apply: "now",
                 label: t("三层边缘色光提示", "三層邊緣色光提示", "Edge Vignette Color Cue"),
                 help: t(
-                    "时缓期间在屏幕四周渲染轻量级的红/蓝/紫渐变光晕，无遮挡弹窗文字。",
-                    "時緩期間在螢幕四周渲染輕量級的紅/藍/紫漸層光暈，無遮擋彈窗文字。",
-                    "Render a subtle 3-layer color border vignette during slow-motion without text popups."
+                    "时缓期间在屏幕四周渲染红/蓝/黑三层渐变光晕（无弹窗），按对后迅速淡出。",
+                    "時緩期間在螢幕四周渲染紅/藍/黑三層漸層光暈（無彈窗），按對後迅速淡出。",
+                    "Render a 3-layer red/blue/black screen-edge vignette during slow-motion without popups."
+                )
+            },
+            {
+                key: "GasProbe",
+                type: "toggle",
+                default: false,
+                apply: "now",
+                label: t("记录主角技能名（调试）", "記錄主角技能名（調試）", "Log Player GAS Abilities (Debug)"),
+                help: t(
+                    "开启后在时缓期间把主角新激活的 GAS 技能名写入日志，便于排查武器派生动作。",
+                    "開啟後在時緩期間把主角新激活的 GAS 技能名寫入日誌，便於排查武器派生動作。",
+                    "Logs newly activated player GAS ability names during slow-motion for diagnostics."
                 )
             },
             {
@@ -360,7 +372,28 @@ function buildMenuDescriptor(onValuesUpdated) {
                     "Generic fix for all switch-weapon counters: seals <60ms invulnerability gaps and covers special counter animations through montage end without altering startup GP timing."
                 )
             }
-        ]
+        ],
+        check(values) {
+            const allSlowOff = values && values.RedRate === "Off" && values.BlueRate === "Off" && values.DarkRate === "Off";
+            if (!allSlowOff) return {};
+            const noSlowMsg = t(
+                "三种光时缓均已禁用，此项暂不生效。",
+                "三種光時緩均已停用，此項暫不生效。",
+                "All three alert slow-motion rates are Off; this setting has no effect."
+            );
+            const warnings = {
+                MinSlowMs: noSlowMsg,
+                InstantRelease: noSlowMsg,
+                ReleasePolicy: noSlowMsg,
+                EdgeGlow: noSlowMsg,
+                GasProbe: noSlowMsg,
+                FilterAllies: noSlowMsg,
+                StandardLeadMs: noSlowMsg,
+                DarkLeadMs: noSlowMsg
+            };
+            if (values.AssistScope === "SlowMoOnly") warnings.AssistScope = noSlowMsg;
+            return warnings;
+        }
     };
 }
 

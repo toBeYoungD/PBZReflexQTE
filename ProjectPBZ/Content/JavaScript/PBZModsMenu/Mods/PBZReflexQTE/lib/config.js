@@ -1,8 +1,8 @@
 "use strict";
 
 /**
- * Configuration schema, defaults, INI serialization, and validation
- * for PBZReflexQTE (~mods/PBZReflexQTE.ini).
+ * Configuration schema, defaults, TXT/INI serialization, and validation
+ * for PBZReflexQTE (Saved/PBZModsMenu/Settings/PBZReflexQTE.txt).
  */
 
 const {
@@ -12,29 +12,30 @@ const {
     resolveSavedFilePath
 } = require("./ue_utils");
 
-const CONFIG_FILENAME = "PBZReflexQTE.ini";
+const CONFIG_FILENAME = "PBZReflexQTE.txt";
 const SAVED_SUBDIR = "PBZModsMenu/Settings/";
 
-const RATE_CHOICES = ["Off", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8"];
+const RATE_CHOICES = ["Off", "0.15", "0.2", "0.25", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9"];
 const RELEASE_POLICIES = ["Smart", "AnyInput", "KeysOnly"];
 const SCOPE_CHOICES = ["Always", "SlowMoOnly"];
 const WINDOW_CHOICES = ["Off", "1.5", "2", "3", "Always"];
 const SPAM_CD_CHOICES = ["Game", "0.2", "0.1", "Off"];
 
 const SCHEMA = [
-    { key: "RedRate", section: "SlowMo", kind: "choice", choices: RATE_CHOICES, default: "0.5" },
-    { key: "BlueRate", section: "SlowMo", kind: "choice", choices: RATE_CHOICES, default: "0.5" },
-    { key: "DarkRate", section: "SlowMo", kind: "choice", choices: RATE_CHOICES, default: "0.5" },
+    { key: "RedRate", section: "SlowMo", kind: "choice", choices: RATE_CHOICES, default: "0.2" },
+    { key: "BlueRate", section: "SlowMo", kind: "choice", choices: RATE_CHOICES, default: "0.2" },
+    { key: "DarkRate", section: "SlowMo", kind: "choice", choices: RATE_CHOICES, default: "0.25" },
     { key: "RedProb", section: "SlowMo", kind: "int", min: 0, max: 100, step: 5, default: 100 },
     { key: "BlueProb", section: "SlowMo", kind: "int", min: 0, max: 100, step: 5, default: 100 },
     { key: "DarkProb", section: "SlowMo", kind: "int", min: 0, max: 100, step: 5, default: 100 },
-    { key: "MinSlowMs", section: "SlowMo", kind: "int", min: 100, max: 2000, step: 50, default: 750 },
+    { key: "MinSlowMs", section: "SlowMo", kind: "int", min: 100, max: 2000, step: 50, default: 100 },
     { key: "StandardLeadMs", section: "SlowMo", kind: "int", min: 0, max: 350, step: 10, default: 150 },
     { key: "DarkLeadMs", section: "SlowMo", kind: "int", min: 0, max: 350, step: 10, default: 30 },
 
     { key: "InstantRelease", section: "QTE", kind: "bool", default: true },
     { key: "ReleasePolicy", section: "QTE", kind: "choice", choices: RELEASE_POLICIES, default: "Smart" },
     { key: "EdgeGlow", section: "QTE", kind: "bool", default: true },
+    { key: "GasProbe", section: "QTE", kind: "bool", default: false },
     { key: "FilterAllies", section: "QTE", kind: "bool", default: true },
 
     { key: "AssistScope", section: "Defense", kind: "choice", choices: SCOPE_CHOICES, default: "Always" },
@@ -239,6 +240,7 @@ function createConfigManager(logger) {
             "Lead=" + activeConfig.StandardLeadMs + "ms/" + activeConfig.DarkLeadMs + "ms",
             "Release=" + (activeConfig.InstantRelease ? activeConfig.ReleasePolicy : "Off"),
             "EdgeGlow=" + activeConfig.EdgeGlow,
+            "GasProbe=" + activeConfig.GasProbe,
             "Scope=" + activeConfig.AssistScope,
             "Parry=" + activeConfig.ParryWindow,
             "Evade=" + activeConfig.EvadeWindow,
