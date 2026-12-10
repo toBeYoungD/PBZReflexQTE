@@ -9,7 +9,7 @@
 const { CONFIG_FILENAME, RATE_CHOICES, RELEASE_POLICIES, SCOPE_CHOICES, WINDOW_CHOICES, SPAM_CD_CHOICES } = require("./config");
 
 const MOD_ID = "PBZReflexQTE";
-const MOD_VERSION = "1.0.3";
+const MOD_VERSION = "1.0.4";
 
 function t(zhHans, zhHant, en) {
     return {

@@ -30,6 +30,7 @@ const { createSwitchInvulnManager } = require("./lib/switch_invuln");
 const ACTIVE_TICK_MS = 16;
 const IDLE_TICK_MS = 16;
 const PERF_WINDOW_MS = 60000;
+const IDENTITY_RECHECK_MS = 1000;
 
 function createRuntime() {
     const logger = createLogger();
@@ -46,13 +47,19 @@ function createRuntime() {
     let timerId = null;
     let lastWorld = null;
     let lastWorldName = "";
+    let lastPlayer = null;
     let lastPlayerPath = "";
+    let lastIdentityCheckMs = 0;
     let lastGameTime = -1;
 
     let perfWindowStart = Date.now();
     let perfTicks = 0;
     let perfSumMs = 0;
     let perfMaxMs = 0;
+    let perfMaxCause = "none";
+    let perfScanMs = 0;
+    let perfDefMs = 0;
+    let perfSwtMs = 0;
     let perfSlowTriggers = 0;
     let perfEarlyExits = 0;
 
@@ -73,7 +80,9 @@ function createRuntime() {
         switchInvuln.resetForWorldChange();
         lastWorld = world || null;
         lastWorldName = world ? (safePathName(world) || safeName(world)) : "";
+        lastPlayer = null;
         lastPlayerPath = "";
+        lastIdentityCheckMs = Date.now();
         lastGameTime = world ? getGameTimeSeconds(world) : -1;
         logger.event("WORLD", "Reset runtime state (" + reason + ") world=" + (lastWorldName || "none"));
     }
@@ -81,10 +90,16 @@ function createRuntime() {
     function maybeFlushPerf(nowMs) {
         if (nowMs - perfWindowStart < PERF_WINDOW_MS) return;
         const avg = perfTicks > 0 ? (perfSumMs / perfTicks).toFixed(3) : "0.000";
+        const hostiles = typeof scanner.getHostileCount === "function" ? scanner.getHostileCount() : 0;
         logger.perf(
             "60s summary: ticks=" + perfTicks
             + " avgTick=" + avg + "ms"
             + " maxTick=" + perfMaxMs.toFixed(2) + "ms"
+            + " maxCause=" + perfMaxCause
+            + " hostiles=" + hostiles
+            + " scan=" + perfScanMs + "ms"
+            + " def=" + perfDefMs + "ms"
+            + " swt=" + perfSwtMs + "ms"
             + " triggers=" + perfSlowTriggers
             + " earlyExits=" + perfEarlyExits
         );
@@ -92,20 +107,27 @@ function createRuntime() {
         perfTicks = 0;
         perfSumMs = 0;
         perfMaxMs = 0;
+        perfMaxCause = "none";
+        perfScanMs = 0;
+        perfDefMs = 0;
+        perfSwtMs = 0;
         perfSlowTriggers = 0;
         perfEarlyExits = 0;
     }
 
     function step() {
         const t0 = Date.now();
+        let stepScanMs = 0;
+        let stepDefMs = 0;
+        let stepSwtMs = 0;
         try {
-            menu.tryRegister();
-            configMgr.pollIfDue();
+            if (!menu.isRegistered()) {
+                menu.tryRegister();
+                configMgr.pollIfDue();
+            }
 
             const cfg = configMgr.get();
             const world = getWorld();
-            const worldName = world ? (safePathName(world) || safeName(world)) : "";
-            const gameTime = world ? getGameTimeSeconds(world) : 0;
 
             if (!isValidUObject(world)) {
                 if (lastWorld !== null) {
@@ -114,10 +136,20 @@ function createRuntime() {
                 return;
             }
 
-            if (world !== lastWorld || worldName !== lastWorldName) {
+            const identityDue = (t0 - lastIdentityCheckMs) >= IDENTITY_RECHECK_MS;
+            if (world !== lastWorld) {
                 resetRuntimeStateOnWorldShift(world, "world-changed");
                 return;
-            } else if (lastGameTime >= 0 && gameTime + 0.25 < lastGameTime) {
+            } else if (identityDue) {
+                const worldName = safePathName(world) || safeName(world);
+                if (worldName !== lastWorldName) {
+                    resetRuntimeStateOnWorldShift(world, "world-changed");
+                    return;
+                }
+            }
+
+            const gameTime = getGameTimeSeconds(world);
+            if (lastGameTime >= 0 && gameTime + 0.25 < lastGameTime) {
                 resetRuntimeStateOnWorldShift(world, "clock-rollback");
                 return;
             }
@@ -125,8 +157,11 @@ function createRuntime() {
 
             const pc = getPlayerController(world);
             const player = getPlayerCharacter(world);
-            const playerPath = isValidUObject(player) ? (safePathName(player) || safeName(player)) : "";
-            if (playerPath && lastPlayerPath && playerPath !== lastPlayerPath) {
+            const validPlayer = isValidUObject(player);
+            const playerPath = validPlayer && (player !== lastPlayer || !lastPlayerPath || identityDue)
+                ? (safePathName(player) || safeName(player))
+                : lastPlayerPath;
+            if (validPlayer && playerPath && lastPlayerPath && playerPath !== lastPlayerPath) {
                 scanner.clearState();
                 earlyExit.reset();
                 edgeFx.cancel(true, t0);
@@ -136,7 +171,9 @@ function createRuntime() {
                 logger.event("PLAYER", "Player actor rebuilt; refreshed defense & overlays");
                 defense.tick(player, cfg, slomo.isActive(), t0, world);
             }
-            if (playerPath) lastPlayerPath = playerPath;
+            lastPlayer = validPlayer ? player : null;
+            if (validPlayer && playerPath) lastPlayerPath = playerPath;
+            if (identityDue) lastIdentityCheckMs = t0;
 
             if (isGamePaused(world)) {
                 if (slomo.isActive()) {
@@ -170,7 +207,9 @@ function createRuntime() {
                         edgeFx.cancel(false, t0);
                         scanner.notifySlowMoEnded(t0);
                     } else {
+                        const ts0 = Date.now();
                         const nextTrig = scanner.scanForTrigger(world, player, cfg, t0, true);
+                        stepScanMs += Date.now() - ts0;
                         if (nextTrig) {
                             perfSlowTriggers += 1;
                             earlyExit.captureBaseline(pc, player, cfg.ReleasePolicy, nextTrig.color);
@@ -181,7 +220,9 @@ function createRuntime() {
                 }
             } else {
                 slomo.maintainGuard(world, t0);
+                const ts0 = Date.now();
                 const trig = scanner.scanForTrigger(world, player, cfg, t0, false);
+                stepScanMs += Date.now() - ts0;
                 if (trig) {
                     perfSlowTriggers += 1;
                     earlyExit.captureBaseline(pc, player, cfg.ReleasePolicy, trig.color);
@@ -191,8 +232,12 @@ function createRuntime() {
             }
 
             edgeFx.tick(t0);
+            const td0 = Date.now();
             defense.tick(player, cfg, slomo.isActive(), t0, world);
+            stepDefMs = Date.now() - td0;
+            const tw0 = Date.now();
             switchInvuln.tick(player, cfg.SwitchCounterInvuln, t0);
+            stepSwtMs = Date.now() - tw0;
             logger.tickFlush();
             maybeFlushPerf(t0);
         } catch (err) {
@@ -201,7 +246,16 @@ function createRuntime() {
             const elapsed = Date.now() - t0;
             perfTicks += 1;
             perfSumMs += elapsed;
-            if (elapsed > perfMaxMs) perfMaxMs = elapsed;
+            perfScanMs += stepScanMs;
+            perfDefMs += stepDefMs;
+            perfSwtMs += stepSwtMs;
+            if (elapsed > perfMaxMs) {
+                perfMaxMs = elapsed;
+                if (stepScanMs >= stepDefMs && stepScanMs >= stepSwtMs && stepScanMs > 0) perfMaxCause = "scan";
+                else if (stepDefMs >= stepSwtMs && stepDefMs > 0) perfMaxCause = "def";
+                else if (stepSwtMs > 0) perfMaxCause = "swt";
+                else perfMaxCause = "other";
+            }
         }
     }
 

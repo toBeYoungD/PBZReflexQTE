@@ -10,7 +10,7 @@ const { resolveSavedFilePath, writeLocalText } = require("./ue_utils");
 
 const LOG_TAG = "[PBZReflexQTE]";
 const MAX_PART_BYTES = 1500000;
-const FLUSH_INTERVAL_MS = 2000;
+const FLUSH_INTERVAL_MS = 5000;
 
 function pad2(n) {
     return n < 10 ? "0" + n : String(n);

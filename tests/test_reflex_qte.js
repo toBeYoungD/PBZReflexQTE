@@ -1364,6 +1364,7 @@ function runSuite() {
                 env.setNearestDodgeFrame(12, { HitGameTime: 120.1, IsHit: false });
                 env.playerTags.add("CharacterState.Stand.Invulnerable.Dodge.Perfect");
 
+                env.waitEventListeners.length = 0;
                 const def = defenseMod.createDefenseManager(null);
                 const cfg = Object.assign(configMod.createDefaults(), {
                     ParryWindow: "Always",
@@ -1379,6 +1380,10 @@ function runSuite() {
                 assert.ok(Math.abs(dashCdo.DurationMagnitude.ScalableFloatMagnitude.Value - 0.5) < 0.001);
                 assert.strictEqual(env.looseTags.has("CharacterState.EditorDebug.Deflect.AlwaysPerfect"), true);
                 assert.ok(Math.abs(deflectEv.Duration - 1.2) < 0.001); // Capped at SWT_DEFLECT_MAX_S (1.2s)
+                assert.strictEqual(bridgedCalls.length, 0); // Event-driven: zero polls until event fires
+
+                env.waitEventListeners[env.waitEventListeners.length - 1]._emit();
+                def.tick(env.playerChar, cfg, false, 120016, env.worldObj);
                 assert.strictEqual(bridgedCalls.length, 1);
 
                 def.restoreAll(env.playerChar);
@@ -1981,10 +1986,13 @@ function runSuite() {
             rt.step();
 
             // 2) respawn (player rebuilt on same world)
-            const origNameFn = env.playerChar.GetName;
-            env.playerChar.GetName = () => "PBZCharacter_Player_Reloaded";
+            const origGetPlayerChar = env.UE.GameplayStatics.GetPlayerCharacter;
+            const rebuiltPlayer = Object.assign({}, env.playerChar, {
+                GetName: () => "PBZCharacter_Player_Reloaded"
+            });
+            env.UE.GameplayStatics.GetPlayerCharacter = () => rebuiltPlayer;
             rt.step();
-            env.playerChar.GetName = origNameFn;
+            env.UE.GameplayStatics.GetPlayerCharacter = origGetPlayerChar;
 
             // 3) explicit world-changed transition
             const world2 = {
@@ -2027,6 +2035,375 @@ function runSuite() {
             assert.ok(gapLog, "Expected GapBridge log entry");
             assert.ok(gapLog.includes("0.396s -> 0.424s"), "Expected fresh read-back in log, got: " + gapLog);
             sw.restoreAll();
+        });
+
+        // 40. GATING: Friendly BP_Monster_*_NpcHelper* blue-flash is ignored while real hostile BP_Monster_* triggers
+        test("40. [Gating] Friendly BP_Monster_HuaShan_NpcHelper_* blue attack is ignored while hostile enemy triggers", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const cfg = configMod.createDefaults();
+            env.actorsInWorld.length = 0;
+
+            const blueTl = {
+                CurrentTime: 0.72,
+                Actions: [
+                    {
+                        GetClass: () => ({ GetName: () => "GAAction_WeaponParticle_BlueRedEye_C" }),
+                        NiagaraEffect: { GetName: () => "NS_AttackAlert_Blue_01" },
+                        StartTime: 0.70,
+                        Duration: 0.30
+                    },
+                    {
+                        GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }),
+                        StartTime: 0.80,
+                        Duration: 0.15,
+                        DeflectBulletType: 2
+                    }
+                ]
+            };
+
+            const npcHelper = {
+                GetName: () => "BP_Monster_HuaShan_NpcHelper_White_XiGu_03_C_2147475065",
+                GetClass: () => ({ GetName: () => "BP_Monster_HuaShan_NpcHelper_White_XiGu_03_C" }),
+                ActorLocation: { X: 180, Y: 0, Z: 0 },
+                AbilitySystemComponent: {
+                    GetName: () => "HelperASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 1,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Helper_Blue_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Helper_Blue_C" }),
+                                GetPlayTimelineTask: () => ({ CurrentTime: 0.72, Timeline: blueTl })
+                            }]
+                        }]
+                    }
+                }
+            };
+
+            assert.strictEqual(scanner.isFriendlyNpc(npcHelper, env.playerChar), true);
+            env.actorsInWorld.push(env.playerChar, npcHelper);
+            assert.strictEqual(scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 190000, false), null);
+
+            // Real hostile monster with the same blue attack still triggers cleanly
+            const realHostile = {
+                GetName: () => "BP_Monster_HuaShan_Disciple_C_1",
+                GetClass: () => ({ GetName: () => "BP_Monster_HuaShan_Disciple_C" }),
+                ActorLocation: { X: 200, Y: 0, Z: 0 },
+                AbilitySystemComponent: {
+                    GetName: () => "EnemyASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: [{
+                            ActiveCount: 1,
+                            NonReplicatedInstances: [{
+                                GetName: () => "GA_Enemy_Blue_C_0",
+                                GetClass: () => ({ GetName: () => "GA_Enemy_Blue_C" }),
+                                GetPlayTimelineTask: () => ({ CurrentTime: 0.72, Timeline: blueTl })
+                            }]
+                        }]
+                    }
+                }
+            };
+            assert.strictEqual(scanner.isFriendlyNpc(realHostile, env.playerChar), false);
+            env.actorsInWorld.push(realHostile);
+            // Past 1000ms enemy rescan interval
+            const hit = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 191100, false);
+            assert.ok(hit && hit.color === "blue");
+            env.actorsInWorld.length = 0;
+        });
+
+        // 41. GATING: Defense & Scanner hot-path throttling (zero idle polls, cached combatConfigs & timelines)
+        test("41. [Gating] Defense has zero idle DeflectComponent/combatConfig polls & Scanner caches timeline specs", () => {
+            const origGetAllObjects = env.UE.GameplayStatics.GetAllObjectsOfClass;
+            const origGetComp = env.playerChar.GetComponentByClass;
+            let getAllObjectsCalls = 0;
+            let deflectFramePollCalls = 0;
+            let timelineInspectCount = 0;
+
+            env.UE.GameplayStatics.GetAllObjectsOfClass = (cls, ref) => {
+                getAllObjectsCalls += 1;
+                return origGetAllObjects(cls, ref);
+            };
+            const spyingDeflectComp = {
+                GetName: () => "SpyDeflectComp",
+                GetClass: () => ({ GetName: () => "DeflectComponent" }),
+                GetNearestValidReceivedFrame: () => {
+                    deflectFramePollCalls += 1;
+                    return -1;
+                }
+            };
+            env.playerChar.GetComponentByClass = (cls) => {
+                if (cls === "DeflectComponent") return spyingDeflectComp;
+                return origGetComp(cls);
+            };
+
+            try {
+                env.waitEventListeners.length = 0;
+                const def = defenseMod.createDefenseManager(null);
+                const cfg = Object.assign(configMod.createDefaults(), {
+                    ParryWindow: "Always",
+                    EvadeWindow: "2",
+                    PerfectEvadeAssist: true
+                });
+
+                // Simulate 30 idle 16ms frames without dodge event: ZERO DeflectComponent polls, <=1 GetAllObjectsOfClass
+                for (let i = 0; i < 30; i++) {
+                    def.tick(env.playerChar, cfg, false, 200000 + i * 16, env.worldObj);
+                }
+                assert.strictEqual(deflectFramePollCalls, 0);
+                assert.ok(getAllObjectsCalls <= 1);
+                def.restoreAll(env.playerChar);
+
+                // Scanner caches compiled timeline specs for named timelines
+                const scanner = scannerMod.createEnemyScanner(null);
+                const cachedTl = {
+                    GetName: () => "TL_Cached_Perf",
+                    Actions: [
+                        {
+                            GetClass: () => { timelineInspectCount += 1; return { GetName: () => "LGAAction_DurationBulletWithDeflect" }; },
+                            StartTime: 0.90,
+                            Duration: 0.10,
+                            DeflectBulletType: 3
+                        }
+                    ]
+                };
+                const task = {
+                    GetName: () => "Task_Perf",
+                    GetClass: () => ({ GetName: () => "AbilityTask" }),
+                    CurrentTime: 0.50,
+                    Timeline: cachedTl
+                };
+                env.actorsInWorld.length = 0;
+                env.actorsInWorld.push({
+                    GetName: () => "Boss_Perf",
+                    GetClass: () => ({ GetName: () => "BP_Monster_Perf_C" }),
+                    ActorLocation: { X: 200, Y: 0, Z: 0 },
+                    AbilitySystemComponent: {
+                        GetName: () => "PerfASC",
+                        GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                        ActivatableAbilities: {
+                            Items: [{
+                                ActiveCount: 1,
+                                NonReplicatedInstances: [{
+                                    GetName: () => "GA_Perf_C_0",
+                                    GetClass: () => ({ GetName: () => "GA_Perf_C" }),
+                                    GetPlayTimelineTask: () => task
+                                }]
+                            }]
+                        }
+                    }
+                });
+
+                scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 210000, false);
+                const afterFirstTick = timelineInspectCount;
+                assert.ok(afterFirstTick >= 1);
+                for (let i = 1; i < 10; i++) {
+                    scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 210000 + i * 16, false);
+                }
+                assert.strictEqual(timelineInspectCount, afterFirstTick);
+                env.actorsInWorld.length = 0;
+            } finally {
+                env.UE.GameplayStatics.GetAllObjectsOfClass = origGetAllObjects;
+                env.playerChar.GetComponentByClass = origGetComp;
+            }
+        });
+
+        // 42. GATING: Zero periodic disk reads when PBZModsMenu registered & zero GetClass() on idle abilities
+        test("42. [Gating] Zero periodic disk polling when menu registered & zero GetClass on idle enemy abilities", () => {
+            const origLoadStr = env.UE.EasyCsv.LoadStringFromLocalFile;
+            const origMenu = globalThis.PBZModsMenu;
+            const origDateNow = Date.now;
+            let loadCalls = 0;
+            let fakeNow = origDateNow();
+            Date.now = () => fakeNow;
+            env.UE.EasyCsv.LoadStringFromLocalFile = (p, ref) => {
+                loadCalls += 1;
+                return origLoadStr(p, ref);
+            };
+            globalThis.PBZModsMenu = {
+                register: () => ({ ok: true }),
+                unregister: () => {}
+            };
+
+            try {
+                const rt = mainMod.createRuntime();
+                rt.start(); // loads disk once on boot & registers menu
+                const loadsAfterStart = loadCalls;
+                assert.strictEqual(rt.getModules().menu.isRegistered(), true);
+
+                env.setGameTime(60.0);
+                rt.step(); // world baseline
+                for (let i = 1; i <= 5; i++) {
+                    fakeNow += 20000; // exceed 15s polling interval every step
+                    rt.step();
+                }
+                assert.strictEqual(loadCalls, loadsAfterStart);
+                rt.stop();
+
+                // Verify O(1) zero-GetClass skip for active non-timeline enemy abilities
+                const scanner = scannerMod.createEnemyScanner(null);
+                let passiveGetClassCalls = 0;
+                env.actorsInWorld.length = 0;
+                env.actorsInWorld.push({
+                    GetName: () => "Boss_IdleAb",
+                    GetClass: () => ({ GetName: () => "BP_Monster_Idle_C" }),
+                    ActorLocation: { X: 200, Y: 0, Z: 0 },
+                    AbilitySystemComponent: {
+                        GetName: () => "IdleASC",
+                        GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                        ActivatableAbilities: {
+                            Items: [{
+                                ActiveCount: 1,
+                                NonReplicatedInstances: [{
+                                    GetName: () => "GA_PassiveBuff_C_0",
+                                    GetClass: () => { passiveGetClassCalls += 1; return { GetName: () => "GA_PassiveBuff_C" }; },
+                                    GetPlayTimelineTask: () => null
+                                }]
+                            }]
+                        }
+                    }
+                });
+
+                for (let i = 0; i < 10; i++) {
+                    scanner.scanForTrigger(env.worldObj, env.playerChar, configMod.createDefaults(), 220000 + i * 16, false);
+                }
+                assert.strictEqual(passiveGetClassCalls, 0);
+                env.actorsInWorld.length = 0;
+            } finally {
+                Date.now = origDateNow;
+                env.UE.EasyCsv.LoadStringFromLocalFile = origLoadStr;
+                globalThis.PBZModsMenu = origMenu;
+            }
+        });
+
+        // 43. GATING: Scanner prefers zero-copy GetRef() on ActivatableAbilities.Items & exposes getHostileCount()
+        test("43. [Gating] Scanner prefers zero-copy GetRef() on ActivatableAbilities.Items & tracks getHostileCount()", () => {
+            const scanner = scannerMod.createEnemyScanner(null);
+            const cfg = configMod.createDefaults();
+            let deepCopyGetCalls = 0;
+            let zeroCopyGetRefCalls = 0;
+
+            const specs = [{
+                ActiveCount: 1,
+                NonReplicatedInstances: [{
+                    GetName: () => "GA_Boss_ZeroCopy_C_0",
+                    GetClass: () => ({ GetName: () => "GA_Boss_ZeroCopy_C" }),
+                    GetPlayTimelineTask: () => ({
+                        CurrentTime: 0.98,
+                        Timeline: {
+                            GetName: () => "TL_ZeroCopy",
+                            Actions: [{
+                                GetClass: () => ({ GetName: () => "LGAAction_DurationBulletWithDeflect" }),
+                                StartTime: 1.00,
+                                Duration: 0.15,
+                                DeflectBulletType: 4
+                            }]
+                        }
+                    })
+                }]
+            }];
+
+            env.actorsInWorld.length = 0;
+            env.actorsInWorld.push({
+                GetName: () => "Boss_ZeroCopy",
+                GetClass: () => ({ GetName: () => "BP_Monster_Boss_ZeroCopy_C" }),
+                ActorLocation: { X: 200, Y: 0, Z: 0 },
+                AbilitySystemComponent: {
+                    GetName: () => "ZeroCopyASC",
+                    GetClass: () => ({ GetName: () => "AbilitySystemComponent" }),
+                    ActivatableAbilities: {
+                        Items: {
+                            Num: () => specs.length,
+                            Get: (i) => { deepCopyGetCalls += 1; return specs[i]; },
+                            GetRef: (i) => { zeroCopyGetRefCalls += 1; return specs[i]; }
+                        }
+                    }
+                }
+            });
+
+            const hit = scanner.scanForTrigger(env.worldObj, env.playerChar, cfg, 230000, false);
+            assert.ok(hit && hit.color === "dark");
+            assert.strictEqual(scanner.getHostileCount(), 1);
+            assert.strictEqual(deepCopyGetCalls, 0);
+            assert.strictEqual(zeroCopyGetRefCalls, 1);
+            env.actorsInWorld.length = 0;
+        });
+
+        // 44. GATING: Steady-state idle ticks avoid per-tick GetPathName/GetName allocations on unchanged world & player
+        test("44. [Gating] Steady-state idle ticks avoid per-tick GetPathName/GetName on unchanged world & player", () => {
+            const origWorldGetName = env.worldObj.GetName;
+            const origPlayerGetName = env.playerChar.GetName;
+            const origGetPathName = env.UE.KismetSystemLibrary.GetPathName;
+            const origGetPlayerChar = env.UE.GameplayStatics.GetPlayerCharacter;
+            const origDateNow = Date.now;
+
+            let worldNameCalls = 0;
+            let playerNameCalls = 0;
+            let pathNameCalls = 0;
+            let fakeNow = 500000;
+
+            Date.now = () => fakeNow;
+            env.worldObj.GetName = () => {
+                worldNameCalls += 1;
+                return origWorldGetName();
+            };
+            env.playerChar.GetName = () => {
+                playerNameCalls += 1;
+                return origPlayerGetName();
+            };
+            env.UE.KismetSystemLibrary.GetPathName = (obj) => {
+                pathNameCalls += 1;
+                if (obj === env.worldObj) return "/Game/Maps/B02/PBZ_Xigu_WP.PBZ_Xigu_WP";
+                if (obj === env.playerChar) return "/Game/Maps/B02/PBZ_Xigu_WP.PBZ_Xigu_WP:PersistentLevel.BP_Renewal_Hun_C_0";
+                return origGetPathName ? origGetPathName(obj) : (typeof obj.GetName === "function" ? obj.GetName() : "");
+            };
+
+            try {
+                env.setGameTime(80.0);
+                const rt = mainMod.createRuntime();
+                rt.start();
+                rt.step(); // world-changed init
+                fakeNow += 16;
+                rt.step(); // establish initial lastPlayer & defense baseline
+
+                worldNameCalls = 0;
+                playerNameCalls = 0;
+                pathNameCalls = 0;
+
+                // 10 consecutive ticks (~160ms total, < 1000ms identity recheck) on unchanged world & player
+                for (let i = 0; i < 10; i++) {
+                    fakeNow += 16;
+                    rt.step();
+                }
+
+                assert.strictEqual(pathNameCalls, 0);
+                assert.strictEqual(worldNameCalls, 0);
+                assert.strictEqual(playerNameCalls, 0);
+
+                // Swapping to a new player object still triggers rebuild detection immediately on next tick
+                env.logs.length = 0;
+                const rebuiltPlayer = Object.assign({}, env.playerChar, {
+                    GetName: () => "PBZCharacter_Player_Respawned"
+                });
+                env.UE.GameplayStatics.GetPlayerCharacter = () => rebuiltPlayer;
+                fakeNow += 16;
+                rt.step();
+                rt.getModules().logger.flushNow();
+
+                assert.ok(env.logs.some((line) => line.includes("[PLAYER] Player actor rebuilt")));
+                rt.stop();
+            } finally {
+                Date.now = origDateNow;
+                env.worldObj.GetName = origWorldGetName;
+                env.playerChar.GetName = origPlayerGetName;
+                env.UE.GameplayStatics.GetPlayerCharacter = origGetPlayerChar;
+                if (origGetPathName === undefined) {
+                    delete env.UE.KismetSystemLibrary.GetPathName;
+                } else {
+                    env.UE.KismetSystemLibrary.GetPathName = origGetPathName;
+                }
+            }
         });
 
         for (const line of results) console.log(line);

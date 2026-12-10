@@ -92,15 +92,24 @@ function discoverTimelinesForAbility(ability) {
     };
 
     for (const tlName of SWT_TIMELINE_NAMES) {
+        let foundByName = false;
         if (typeof ability.GetTimelineByName === "function") {
-            try { addTl(ability.GetTimelineByName(tlName), tlName); } catch (_) {}
+            try {
+                const directTl = ability.GetTimelineByName(tlName);
+                if (isValidUObject(directTl)) {
+                    addTl(directTl, tlName);
+                    foundByName = true;
+                }
+            } catch (_) {}
         }
-        let clsPath = "";
-        try {
-            if (typeof ability.GetClass === "function") clsPath = safePathName(ability.GetClass());
-        } catch (_) { clsPath = ""; }
-        if (clsPath) {
-            addTl(findObjectSafe(clsPath + ":" + tlName), tlName);
+        if (!foundByName) {
+            let clsPath = "";
+            try {
+                if (typeof ability.GetClass === "function") clsPath = safePathName(ability.GetClass());
+            } catch (_) { clsPath = ""; }
+            if (clsPath) {
+                addTl(findObjectSafe(clsPath + ":" + tlName), tlName);
+            }
         }
     }
 
@@ -404,8 +413,13 @@ function createSwitchInvulnManager(logger) {
             return;
         }
         if (!isValidUObject(player)) return;
-        if (nowMs - lastScanMs < 500) return;
-        lastScanMs = nowMs;
+        if (lastScanMs === 0) {
+            lastScanMs = nowMs - 5000;
+        } else if (nowMs - lastScanMs < 10000) {
+            return;
+        } else {
+            lastScanMs = nowMs;
+        }
 
         const timelines = collectPlayerSwitchTimelines(player);
         for (const entry of timelines) {

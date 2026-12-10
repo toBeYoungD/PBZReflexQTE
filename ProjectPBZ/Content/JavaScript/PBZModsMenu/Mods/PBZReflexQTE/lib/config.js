@@ -222,7 +222,7 @@ function createConfigManager(logger) {
 
     function pollIfDue() {
         const now = Date.now();
-        if (now - lastPollMs < 3000) return;
+        if (now - lastPollMs < 15000) return;
         lastPollMs = now;
         loadFromDisk(false);
     }

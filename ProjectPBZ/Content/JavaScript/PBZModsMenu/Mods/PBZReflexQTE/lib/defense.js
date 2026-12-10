@@ -63,6 +63,8 @@ const SPAM_CD_FIELDS = ["Deflect Quickclick Punish Cooldown", "DeflectQuickclick
 
 const SWT_ABILITY_RE = /_SWT|SwitchWeapon|GuardPoint/i;
 const SWT_TIMELINE_NAMES = ["Main", "Main_Switch", "Slash", "Counter", "Success", "Special", "GP", "Power", "Finish"];
+const SWT_SCAN_INTERVAL_MS = 10000;
+const ALWAYS_CHECK_INTERVAL_MS = 500;
 
 function parseWindowMultiplier(val, isParry) {
     if (!val || val === "Off") return 1.0;
@@ -82,18 +84,31 @@ function createDefenseManager(logger) {
     let alwaysViaLoose = false;
 
     let frameListen = null;
+    let framePawn = null;
     let framePawnPath = "";
     let frameUntilGameSec = 0;
     let frameTried = [];
+    let watchActive = false;
+    let cachedDeflectComp = null;
+    let cachedDeflectCompPawn = null;
+    let cachedDeflectCompPath = "";
+    let cachedCombatConfigs = null;
 
+    let lastAppliedKey = "";
+    let nextSwtScanMs = 0;
+    let nextAlwaysCheckMs = 0;
     let graceUntilMs = 0;
-    let lastScanMs = 0;
     let lastBridgeTriggerMs = 0;
     let cachedDodgeTag = null;
     let cachedDodgeInput = undefined;
     let loggedProbe = false;
 
     function resolveCombatConfigs() {
+        if (Array.isArray(cachedCombatConfigs) && cachedCombatConfigs.length > 0) {
+            if (cachedCombatConfigs.every((entry) => isValidUObject(entry.obj))) {
+                return cachedCombatConfigs;
+            }
+        }
         const results = [];
         const seen = new Set();
         const candidates = [];
@@ -107,9 +122,11 @@ function createDefenseManager(logger) {
         if (hooks && Array.isArray(hooks.globalCombatConfigs)) {
             for (const o of hooks.globalCombatConfigs) candidates.push(o);
         }
-        const objCls = safeStaticClass("Object");
-        if (objCls) {
-            for (const o of getAllObjectsOfClass(objCls)) candidates.push(o);
+        if (candidates.length === 0) {
+            const objCls = safeStaticClass("Object");
+            if (objCls) {
+                for (const o of getAllObjectsOfClass(objCls)) candidates.push(o);
+            }
         }
 
         for (const obj of candidates) {
@@ -121,6 +138,9 @@ function createDefenseManager(logger) {
                 seen.add(key);
                 results.push({ key, obj });
             }
+        }
+        if (results.length > 0) {
+            cachedCombatConfigs = results;
         }
         return results;
     }
@@ -268,14 +288,23 @@ function createDefenseManager(logger) {
                 if (!SWT_ABILITY_RE.test(abName)) continue;
 
                 for (const tlName of SWT_TIMELINE_NAMES) {
+                    let foundByName = false;
                     if (typeof ab.GetTimelineByName === "function") {
-                        try { addTl(ab.GetTimelineByName(tlName), abName, tlName); } catch (_) {}
+                        try {
+                            const directTl = ab.GetTimelineByName(tlName);
+                            if (isValidUObject(directTl)) {
+                                addTl(directTl, abName, tlName);
+                                foundByName = true;
+                            }
+                        } catch (_) {}
                     }
-                    let clsPath = "";
-                    try {
-                        if (typeof ab.GetClass === "function") clsPath = safePathName(ab.GetClass());
-                    } catch (_) { clsPath = ""; }
-                    if (clsPath) addTl(findObjectSafe(clsPath + ":" + tlName), abName, tlName);
+                    if (!foundByName) {
+                        let clsPath = "";
+                        try {
+                            if (typeof ab.GetClass === "function") clsPath = safePathName(ab.GetClass());
+                        } catch (_) { clsPath = ""; }
+                        if (clsPath) addTl(findObjectSafe(clsPath + ":" + tlName), abName, tlName);
+                    }
                 }
                 if (typeof ab.GetPlayTimelineTask === "function") {
                     try {
@@ -483,11 +512,22 @@ function createDefenseManager(logger) {
     }
 
     function resolveDeflectComponent(player) {
+        if (player === cachedDeflectCompPawn && isValidUObject(cachedDeflectComp)) {
+            return cachedDeflectComp;
+        }
+        const pp = safePathName(player) || safeName(player);
+        if (pp && pp === cachedDeflectCompPath && isValidUObject(cachedDeflectComp)) {
+            cachedDeflectCompPawn = player;
+            return cachedDeflectComp;
+        }
         try {
             const compCls = safeStaticClass("DeflectComponent");
             if (compCls && typeof player.GetComponentByClass === "function") {
                 const comp = player.GetComponentByClass(compCls);
                 if (isValidUObject(comp) && typeof comp.GetNearestValidReceivedFrame === "function") {
+                    cachedDeflectCompPawn = player;
+                    cachedDeflectCompPath = pp;
+                    cachedDeflectComp = comp;
                     return comp;
                 }
             }
@@ -497,9 +537,13 @@ function createDefenseManager(logger) {
 
     function ensureDodgeFrameListener(world, player) {
         if (!isValidUObject(player)) return false;
+        if (player === framePawn && isValidUObject(frameListen)) return true;
         const pp = safePathName(player) || safeName(player);
         if (!pp) return false;
-        if (framePawnPath === pp && isValidUObject(frameListen)) return true;
+        if (framePawnPath === pp && isValidUObject(frameListen)) {
+            framePawn = player;
+            return true;
+        }
 
         try {
             const WaitAsync = safeUEType("AbilityAsync_WaitGameplayEvent");
@@ -507,13 +551,16 @@ function createDefenseManager(logger) {
             const listen = WaitAsync.WaitGameplayEventToActor(player, makeGameplayTag(DODGE_DEFENDER_EVENT_TAG), false, false);
             if (!listen) return false;
             listen.EventReceived.Add(() => {
+                watchActive = true;
                 frameUntilGameSec = getGameTimeSeconds(world) + DODGE_FRAME_WATCH_S;
             });
             listen.Activate();
             frameListen = listen;
+            framePawn = player;
             framePawnPath = pp;
             frameTried = [];
-            frameUntilGameSec = getGameTimeSeconds(world) + DODGE_FRAME_WATCH_S;
+            watchActive = false;
+            frameUntilGameSec = 0;
             if (logger) logger.event("DODGE_BRIDGE", "Bound dodge frame event listener on " + safeName(player));
             return true;
         } catch (_) {
@@ -524,9 +571,10 @@ function createDefenseManager(logger) {
     function checkPerfectEvadeBridge(player, nowMs, enabled, world) {
         if (!enabled || !isValidUObject(player)) return false;
         if (nowMs - lastBridgeTriggerMs < EVADE_BRIDGE_DEBOUNCE_MS) return false;
-        if (isSwitchOrGuardPointRunning(player)) return false;
 
-        const asc = getAbilitySystemComponent(player);
+        const asc = player.AbilitySystemComponent && isValidUObject(player.AbilitySystemComponent)
+            ? player.AbilitySystemComponent
+            : getAbilitySystemComponent(player);
         if (!asc || typeof asc.HasMatchingGameplayTag !== "function") return false;
 
         try {
@@ -535,6 +583,7 @@ function createDefenseManager(logger) {
             if (deflectComp) {
                 const gameSec = isValidUObject(world) ? getGameTimeSeconds(world) : (nowMs / 1000);
                 if (frameUntilGameSec > 0 && gameSec > frameUntilGameSec) {
+                    watchActive = false;
                     return false;
                 }
                 const puerts = getPuerts();
@@ -557,6 +606,7 @@ function createDefenseManager(logger) {
 
             if (!cachedDodgeTag) cachedDodgeTag = makeGameplayTag(PERFECT_DODGE_ABILITY_TAG);
             if (asc.HasMatchingGameplayTag(cachedDodgeTag)) return false;
+            if (isSwitchOrGuardPointRunning(player)) return false;
 
             const ownerTarget = resolveAbilityInputTarget(player, asc);
             if (!ownerTarget) return false;
@@ -586,19 +636,30 @@ function createDefenseManager(logger) {
         const parryTarget = boostAllowed ? parseWindowMultiplier(cfg.ParryWindow, true) : 1.0;
         const evadeTarget = boostAllowed ? parseWindowMultiplier(cfg.EvadeWindow, false) : 1.0;
         const spamCdMode = boostAllowed ? cfg.SpamGuardCd : "Game";
+        const key = [boostAllowed ? 1 : 0, parryTarget, evadeTarget, spamCdMode].join("|");
+        const changed = key !== lastAppliedKey;
 
-        if (nowMs - lastScanMs >= 250 || !boostAllowed || parryTarget === "always") {
-            lastScanMs = nowMs;
-            const asc = getAbilitySystemComponent(player);
-            if (parryTarget === "always") {
-                applyCombatConfigs(1.0, spamCdMode);
-                if (isValidUObject(player) && asc) keepAlwaysPerfect(player, asc);
+        if (changed || (parryTarget === "always" && nowMs >= nextAlwaysCheckMs)) {
+            const asc = isValidUObject(player) ? getAbilitySystemComponent(player) : null;
+            if (changed) {
+                if (parryTarget === "always") {
+                    applyCombatConfigs(1.0, spamCdMode);
+                    if (asc) keepAlwaysPerfect(player, asc);
+                    nextAlwaysCheckMs = nowMs + ALWAYS_CHECK_INTERVAL_MS;
+                } else {
+                    if (asc) dropAlwaysPerfect(player, asc);
+                    applyCombatConfigs(parryTarget, spamCdMode);
+                }
+                applyPerfectDashScaling(evadeTarget);
+                lastAppliedKey = key;
             } else {
-                if (isValidUObject(player) && asc) dropAlwaysPerfect(player, asc);
-                applyCombatConfigs(parryTarget, spamCdMode);
+                nextAlwaysCheckMs = nowMs + ALWAYS_CHECK_INTERVAL_MS;
+                if (asc) keepAlwaysPerfect(player, asc);
             }
+        }
 
-            const dashOk = applyPerfectDashScaling(evadeTarget);
+        if (changed || nowMs >= nextSwtScanMs) {
+            nextSwtScanMs = nowMs + SWT_SCAN_INTERVAL_MS;
             if (isValidUObject(player)) {
                 applyDeflectFramesOnPlayer(player, parryTarget);
             }
@@ -607,7 +668,7 @@ function createDefenseManager(logger) {
                 logger.event(
                     "PROBE",
                     "Defense combatConfigs=" + configBackups.size
-                    + " perfectDashCdo=" + (dashOk || isValidUObject(perfectDashCdo))
+                    + " perfectDashCdo=" + isValidUObject(perfectDashCdo)
                     + " deflectFrames=" + deflectFrameBackups.size
                 );
             }
@@ -615,23 +676,32 @@ function createDefenseManager(logger) {
 
         const bridgeActive = boostAllowed && cfg.PerfectEvadeAssist && cfg.EvadeWindow !== "Off";
         if (bridgeActive && isValidUObject(player)) {
-            ensureDodgeFrameListener(world, player);
-            checkPerfectEvadeBridge(player, nowMs, true, world);
+            const hasListener = ensureDodgeFrameListener(world, player);
+            if (!hasListener || watchActive) {
+                checkPerfectEvadeBridge(player, nowMs, true, world);
+            }
         }
     }
 
     function resetForWorldChange() {
         deflectFrameBackups.clear();
         frameListen = null;
+        framePawn = null;
         framePawnPath = "";
         frameUntilGameSec = 0;
         frameTried = [];
+        watchActive = false;
+        cachedDeflectComp = null;
+        cachedDeflectCompPawn = null;
+        cachedDeflectCompPath = "";
         alwaysPawnPath = "";
         alwaysViaLoose = false;
+        lastAppliedKey = "";
+        nextSwtScanMs = 0;
+        nextAlwaysCheckMs = 0;
         graceUntilMs = 0;
         cachedDodgeInput = undefined;
         loggedProbe = false;
-        lastScanMs = 0;
     }
 
     function restoreAll(player) {

@@ -12,6 +12,12 @@
 
 ## 更新日志
 
+### v1.0.4（性能优化与友军过滤修复）
+- 重构热路径性能：改为事件驱动的 `PerfectDodge` 监听（`WaitGameplayEventToActor`）、缓存 `GlobalConfig_Combat_*` 与招式时间轴规格（`timelineSpecCache`）、优先使用零拷贝 `GetRef()` 读取技能数组、交错拉宽 `10s` 全量扫描周期并在 `PBZModsMenu` 注册后停止周期性磁盘读盘，实机稳态主循环平均耗时降至 `~0.07–0.2ms`。
+- 消除稳态每帧 `GetPathName`/`GetName` 字符串分配：在 `main.js`、`lib/defense.js` 与 `lib/scanner.js` 中对未变更的 `world`、`player` 与敌对单位增加引用快速路径与元数据缓存。
+- 修复 `BP_Monster_HuaShan_NpcHelper_*` 等友军助战 NPC 的蓝光攻击绕过 `FilterAllies` 友军过滤导致误触发时缓的问题。
+- 扩展自动化门禁回归测试至 44/44 全部通过。
+
 ### v1.0.3（实机 FLGAActionEvent 结构体、时钟追踪与 Slomo 修复）
 - 修复真机 UE5 `LGATimeline.Actions` 实为 `FLGAActionEvent` 结构体数组的问题：解包内部的 `Action` (`ULGAAction`) 对象并读写外层结构体 `StartTime`/`Duration`，彻底解决实机敌人招式扫描、防御帧扩展与全武器切武无敌修正无法命中的问题。
 - 修复实机 `LGATimeline` 无 `CurrentTime` 字段及 `NiagaraSystem` 为 `UObject` 的问题：基于世界游戏时钟追踪敌人活跃技能已播放时长，并安全解析粒子资产名/路径。
@@ -61,14 +67,14 @@
 
 ### 手动安装（一键解压即用）
 1. 关闭游戏。
-2. 前往 [Releases](https://github.com/toBeYoungD/PBZReflexQTE/releases) 下载 `PBZReflexQTE-1.0.3.zip` 并解压。
+2. 前往 [Releases](https://github.com/toBeYoungD/PBZReflexQTE/releases) 下载 `PBZReflexQTE-1.0.4.zip` 并解压。
 3. 将压缩包内的 `ProjectPBZ` 文件夹整体复制到游戏根目录（例如 `C:\Program Files (x86)\Steam\steamapps\common\PBZ\`），合并后存在：
    - `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\main.js`（及 `lib\*.js`）
 4. 启动游戏，按 **F9 → Mods Menu → 瞬影反应辅助（Reflex QTE Assist）** 即可实时调节并自动保存到本地目录，无需手动复制配置文件！
 
 ### Vortex 安装
 1. 在 Vortex 中选择 *Phantom Blade Zero*。
-2. 将 `PBZReflexQTE-1.0.3.zip` 拖入 Mods 列表安装、启用并点击 Deploy。
+2. 将 `PBZReflexQTE-1.0.4.zip` 拖入 Mods 列表安装、启用并点击 Deploy。
 
 ### 卸载方法
 关闭游戏后删除 `ProjectPBZ\Content\JavaScript\PBZModsMenu\Mods\PBZReflexQTE\` 即可（若曾修改并保存配置，可选删 `%LOCALAPPDATA%\ProjectPBZ\Saved\PBZModsMenu\Settings\PBZReflexQTE.txt`）。
